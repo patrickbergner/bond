@@ -11,6 +11,7 @@ fi
 LDFLAGS="-s -w -X main.Version=${VERSION}"
 
 go run ./tools/fetch
+go run ./tools/thirdparty LICENSES-third-party.txt
 go vet ./...
 go test ./...
 

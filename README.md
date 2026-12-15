@@ -337,7 +337,8 @@ drive happens to be current – so BOND refuses it rather than backing up someth
 ## How it is built
 
 ```
-./build.sh   # fetch embedded binaries, vet, test, then cross-compile all five platforms
+./build.sh          # fetch embedded binaries, vet, test, then cross-compile all five platforms
+./dist/package.sh   # the release zips and SHA256SUMS.txt into dist/, from those binaries
 ```
 
 Targets: `windows/amd64`, `windows/arm64`, `linux/amd64`, `linux/arm64`, `darwin/arm64`. The version they report

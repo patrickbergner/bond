@@ -48,6 +48,9 @@ type manifest struct {
 
 type tool struct {
 	Version string `json:"version"`
+	// Source is where this version's source code is. Nothing is fetched from
+	// there; tools/thirdparty names it next to the tool's licence.
+	Source string `json:"source"`
 	// BinDir is where this tool's binaries are installed, relative to the
 	// repository root. It is the package that embeds them that decides.
 	BinDir   string          `json:"binDir"`
@@ -554,7 +557,7 @@ func (m *manifest) only(target string) (*manifest, error) {
 	out := &manifest{Tools: make(map[string]*tool, len(m.Tools))}
 	for _, name := range toolNames(m) {
 		t := m.Tools[name]
-		narrowed := &tool{Version: t.Version, BinDir: t.BinDir, Packages: map[string]*pkg{}}
+		narrowed := &tool{Version: t.Version, Source: t.Source, BinDir: t.BinDir, Packages: map[string]*pkg{}}
 		var targets []string
 		for _, b := range t.Binaries {
 			targets = append(targets, b.Target)

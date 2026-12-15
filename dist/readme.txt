@@ -17,7 +17,9 @@ CONTENTS OF THIS PACKAGE
                         config.json
   readme.txt            this file
   LICENSE               BOND's own licence (MIT)
-  LICENSE-7-Zip.txt     the terms of the 7-Zip build embedded in the binary
+  LICENSES-third-party.txt
+                        the licences of 7-Zip, Go and the Go modules in the
+                        binary
 
 
 GETTING STARTED
@@ -227,5 +229,7 @@ LICENSE
 
 BOND is MIT licensed. See the LICENSE file in this folder.
 
-The binary embeds a build of 7-Zip, which is licensed separately; its terms
-are in LICENSE-7-Zip.txt in this folder.
+The binary embeds a build of 7-Zip, which is licensed separately, mostly under
+the GNU LGPL. Its terms and a link to its source code are in
+LICENSES-third-party.txt in this folder, with the licences of Go and of the Go
+modules compiled into the binary.

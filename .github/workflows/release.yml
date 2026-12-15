@@ -91,7 +91,6 @@ jobs:
           name: bond-${{ steps.version.outputs.version }}
           path: |
             dist/bond-*.zip
-            dist/bond-*.tar.gz
             dist/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0 # the payload is already-compressed archives
@@ -104,7 +103,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          archives=(dist/bond-"$VERSION"-*)
+          archives=(dist/bond-"$VERSION"-*.zip)
           if [ "${#archives[@]}" -ne 5 ]; then
             echo "error: expected 5 archives in dist/, found ${#archives[@]}" >&2
             printf '  %s\n' "${archives[@]}" >&2

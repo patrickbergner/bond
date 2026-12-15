@@ -2,6 +2,7 @@
   "tools": {
     "7-zip": {
       "version": "26.06",
+      "source": "https://github.com/ip7z/7zip/releases/download/26.06/7z2606-src.tar.xz",
       "binDir": "internal/sevenzip/bin",
       "packages": {
         "extra": {
