@@ -25,6 +25,26 @@ import (
 // heap; 7-Zip runs in its own process and its memory is a function of the
 // compression level, not of how much is fed through it.
 
+// The two payloads every comparison here is made between, and how much more heap
+// the large one may take.
+//
+// A peak reading is mostly a statement about the garbage collector. Every shard
+// is sealed into a fresh buffer, HeapAlloc counts the ones nobody has collected
+// yet, and the collector lets the heap reach twice what it last found live –
+// where "live" includes whatever was allocated while it was looking. The same
+// backup therefore peaks anywhere between two and four stripes depending on how
+// the disk and the scheduler happen to line up. With 64 MiB against 16 and a
+// limit of 1.6, that alone failed the test on a fast Linux machine.
+//
+// That noise is a bounded factor however much data goes through, and a leak is
+// not. So the payloads are sixteen times apart rather than the limit being
+// loosened on its own: holding on to a tenth of the data is still caught.
+const (
+	smallPayload  = 16 << 20
+	largePayload  = 256 << 20
+	maxHeapGrowth = 3.0
+)
+
 // peakHeap samples the heap while fn runs and returns the highest reading.
 func peakHeap(fn func()) uint64 {
 	runtime.GC()
@@ -117,11 +137,8 @@ func TestMemoryDoesNotGrowWithThePayload(t *testing.T) {
 		return peak, result
 	}
 
-	const small = 16 << 20
-	const large = 64 << 20
-
-	peakSmall, resSmall := measure(small)
-	peakLarge, resLarge := measure(large)
+	peakSmall, resSmall := measure(smallPayload)
+	peakLarge, resLarge := measure(largePayload)
 
 	// The geometry has to be the same in both runs, or the comparison says
 	// nothing. shardSizeFor shrinks shards for small payloads; both of these are
@@ -132,16 +149,12 @@ func TestMemoryDoesNotGrowWithThePayload(t *testing.T) {
 	}
 
 	t.Logf("stripe is %d KiB (%d+%d shards of %d KiB)", stripe>>10, plan.Data, plan.Parity, shard>>10)
-	t.Logf("%3d MiB in: peak heap %d KiB", small>>20, peakSmall>>10)
-	t.Logf("%3d MiB in: peak heap %d KiB", large>>20, peakLarge>>10)
+	t.Logf("%3d MiB in: peak heap %d KiB", smallPayload>>20, peakSmall>>10)
+	t.Logf("%3d MiB in: peak heap %d KiB", largePayload>>20, peakLarge>>10)
 
-	// Four times the data must not mean anything like four times the memory.
-	// A generous factor, because heap readings are noisy and the garbage
-	// collector is free to keep more than the live set – but nowhere near the
-	// factor of four that a buffering implementation would show.
-	if float64(peakLarge) > 1.6*float64(peakSmall) {
-		t.Errorf("four times the payload took %.1f times the heap (%d KiB against %d KiB); memory is scaling with the data",
-			float64(peakLarge)/float64(peakSmall), peakLarge>>10, peakSmall>>10)
+	if float64(peakLarge) > maxHeapGrowth*float64(peakSmall) {
+		t.Errorf("%d times the payload took %.1f times the heap (%d KiB against %d KiB); memory is scaling with the data",
+			largePayload/smallPayload, float64(peakLarge)/float64(peakSmall), peakLarge>>10, peakSmall>>10)
 	}
 
 	// And in absolute terms it stays within a handful of stripes, which is the
@@ -182,13 +195,14 @@ func TestRestoreMemoryDoesNotGrowWithThePayload(t *testing.T) {
 		})
 	}
 
-	peakSmall := measure(16 << 20)
-	peakLarge := measure(64 << 20)
-	t.Logf("restore: 16 MiB peak heap %d KiB, 64 MiB peak heap %d KiB", peakSmall>>10, peakLarge>>10)
+	peakSmall := measure(smallPayload)
+	peakLarge := measure(largePayload)
+	t.Logf("restore: %d MiB peak heap %d KiB, %d MiB peak heap %d KiB",
+		smallPayload>>20, peakSmall>>10, largePayload>>20, peakLarge>>10)
 
-	if float64(peakLarge) > 1.6*float64(peakSmall) {
-		t.Errorf("restoring four times the payload took %.1f times the heap; memory is scaling with the data",
-			float64(peakLarge)/float64(peakSmall))
+	if float64(peakLarge) > maxHeapGrowth*float64(peakSmall) {
+		t.Errorf("restoring %d times the payload took %.1f times the heap; memory is scaling with the data",
+			largePayload/smallPayload, float64(peakLarge)/float64(peakSmall))
 	}
 }
 

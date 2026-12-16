@@ -795,18 +795,20 @@ lines of the parser and never reaches the arithmetic, which is the only place an
 ### Memory
 
 The streaming pipeline's promise is that a backup of a terabyte needs a terabyte of disk and no memory to match, so
-`TestMemoryDoesNotGrowWithThePayload` measures it: the same tree at 16 MiB and at 64 MiB, same geometry, peak Go heap
-sampled throughout.
+`TestMemoryDoesNotGrowWithThePayload` measures it: the same tree at 16 MiB and at 256 MiB, same geometry, peak Go heap
+sampled throughout. Medians of ten runs on Windows:
 
 | Payload | Peak heap, backup | Peak heap, restore |
 |---:|---:|---:|
-| 16 MiB | 11.7 MiB | 3.7 MiB |
-| 64 MiB | 11.9 MiB | 3.9 MiB |
+| 16 MiB | 12.2 MiB | 1.6 MiB |
+| 256 MiB | 13.0 MiB | 1.7 MiB |
 
-Four times the data, two percent more memory. The working set is one stripe – `(k+p) × shardSize`, which is 88 MiB at
-the defaults and 5.5 MiB in that test – plus the file index, which is the one thing that does grow with the backup: a
-measured **40 bytes per file** in the finished container. A million files is 40 MB; `storeFileIndex: false` turns it
-off. 7-Zip's own memory is separate and is a function of the compression level, not of how much is fed through it.
+Sixteen times the data, six percent more memory. The peak includes buffers the garbage collector has not reclaimed yet,
+so it moves with the machine: a fast Linux box has been seen at 22.3 MiB for the same backup at 64 MiB. The working set
+is one stripe – `(k+p) × shardSize`, which is 88 MiB at the defaults and 5.5 MiB in that test – plus the file index,
+which is the one thing that does grow with the backup: a measured **40 bytes per file** in the finished container. A
+million files is 40 MB; `storeFileIndex: false` turns it off. 7-Zip's own memory is separate and is a function of the
+compression level, not of how much is fed through it.
 
 ### Long paths
 
