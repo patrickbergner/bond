@@ -1,14 +1,18 @@
 package container
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/patrickbergner/bond/internal/crypto"
 	"github.com/patrickbergner/bond/internal/format"
@@ -45,8 +49,15 @@ type Reader struct {
 	expect        *crypto.WriterPublic
 	writerChecked bool
 
-	// openedWith is the kind of slot the unlock went through.
-	openedWith crypto.SlotType
+	// opened is the slot the unlock went through, and openedSecret says which of
+	// the secrets offered opened it. After a key change that was cut short the
+	// slot can be one the current table no longer lists; see settleSlots.
+	opened       *crypto.Slot
+	openedSecret int
+
+	// staleSlots is set when the file still holds the key-slot table from
+	// before the last key change.
+	staleSlots bool
 
 	// notices records what had to be worked around to open this container. An
 	// empty list means every first choice was intact.
@@ -78,22 +89,23 @@ func (r *Reader) Volumes() int { return r.vols.Count() }
 // Paths lists the container's files, in order.
 func (r *Reader) Paths() []string { return r.vols.Paths() }
 
-func (r *Reader) readSlotTables() error {
-	first := r.vols.First()
+func (r *Reader) readSlotTables() (err error) {
+	r.tables, err = readTables(r.vols.First())
+	return err
+}
+
+// readTables reads both key-slot tables of a first volume and returns the ones
+// that parse, newest first.
+func readTables(first *volume) ([]format.TableCopy, error) {
 	a := make([]byte, format.SlotTableSize)
 	b := make([]byte, format.SlotTableSize)
 	if _, err := first.ReadAt(a, format.SlotTableAOffset); err != nil {
-		return fmt.Errorf("reading key slots: %w", err)
+		return nil, fmt.Errorf("reading key slots: %w", err)
 	}
 	if _, err := first.ReadAt(b, format.SlotTableBOffset); err != nil {
-		return fmt.Errorf("reading key slots: %w", err)
+		return nil, fmt.Errorf("reading key slots: %w", err)
 	}
-	tables, err := format.PickTables(a, b)
-	if err != nil {
-		return err
-	}
-	r.tables = tables
-	return nil
+	return format.PickTables(a, b)
 }
 
 func (r *Reader) table() *format.SlotTable { return r.tables[r.using].Table }
@@ -110,8 +122,50 @@ func (r *Reader) Superblock() *format.Superblock { return r.sb }
 // HeaderSource says which copy of the header was used.
 func (r *Reader) HeaderSource() string { return r.sbSource }
 
-// Slots lists the ways this container can be opened.
+// Slots lists the ways this container can be opened: once it is unlocked, those
+// of its current key-slot table, and before that those of the first table that
+// parses, which is a claim like everything else read without a key.
 func (r *Reader) Slots() []*crypto.Slot { return r.table().Slots }
+
+// AllSlots lists the slots of every key-slot table that parses, each one once.
+//
+// This, and not Slots, is what decides which secrets are worth offering. Before
+// a key is in hand nobody knows which table is the good one, and a flipped bit
+// in a slot's type, or in the slot count, leaves the first table perfectly
+// readable and wrong about what opens the container. A caller that went by that
+// table alone turned the right key away before it was ever tried, with the
+// intact copy 64 KiB further on.
+func (r *Reader) AllSlots() []*crypto.Slot {
+	var out []*crypto.Slot
+	for _, t := range r.tables {
+		for _, s := range t.Table.Slots {
+			known := false
+			for _, o := range out {
+				if o.Type == s.Type && bytes.Equal(o.UUID, s.UUID) {
+					known = true
+					break
+				}
+			}
+			if !known {
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+// SpareSlots lists what the second key-slot table holds when it is not a copy
+// of the first, which is something an operator deciding what key to fetch has to
+// know. With two identical tables, or only one that parses, it returns false.
+func (r *Reader) SpareSlots() ([]*crypto.Slot, bool) {
+	if len(r.tables) < 2 || r.tables[0].Table.IdenticalTo(r.tables[1].Table) {
+		return nil, false
+	}
+	return r.tables[1].Table.Slots, true
+}
+
+// SlotTables is how many of the two key-slot tables parse.
+func (r *Reader) SlotTables() int { return len(r.tables) }
 
 // Unlocked reports whether the container has been opened.
 func (r *Reader) Unlocked() bool { return r.unlocked }
@@ -223,14 +277,18 @@ func (r *Reader) UnlockWithOptions(opts UnlockOptions, secrets ...crypto.Unlocke
 	first := r.vols.First()
 	var firstErr error
 	var policyErr error
+	var settledErr error
 	for h := range first.scan.copies {
 		first.use(h)
 		r.sb, r.sbSource = first.sb, first.source()
 
 		for t := range r.tables {
 			r.using = t
-			err := r.unlockWith(secrets, budget, cache)
+			authentic, err := r.unlockWith(secrets, budget, cache)
 			if err != nil {
+				if authentic && settledErr == nil {
+					settledErr = err
+				}
 				if policyErr == nil && errors.Is(err, crypto.ErrKDFPolicy) {
 					policyErr = err
 				}
@@ -239,7 +297,7 @@ func (r *Reader) UnlockWithOptions(opts UnlockOptions, secrets ...crypto.Unlocke
 				}
 				continue
 			}
-			r.noteMetadata()
+			r.noteMetadata(r.settleSlots())
 			r.unlocked = true
 			return nil
 		}
@@ -250,6 +308,13 @@ func (r *Reader) UnlockWithOptions(opts UnlockOptions, secrets ...crypto.Unlocke
 	first.use(0)
 	r.sb, r.sbSource = first.sb, first.source()
 	r.using = 0
+	// What went wrong under an authentic header is what is wrong with the
+	// container: a volume that is missing, a writer that is not the expected one.
+	// The complaint of the other copy, that it is damaged, is true and is not the
+	// reason.
+	if settledErr != nil {
+		return settledErr
+	}
 	if policyErr != nil {
 		return policyErr
 	}
@@ -352,41 +417,93 @@ func (r *Reader) note(msg string) { r.notices = append(r.notices, msg) }
 // perfectly healthy, while being one flip from unopenable. Repair reads the
 // presence of any notice as "there is redundancy to put back", so a region that
 // stays quiet here is a region that never gets healed.
-func (r *Reader) noteMetadata() {
+func (r *Reader) noteMetadata(slotNotice string) {
 	for _, v := range r.vols.vols {
 		if msg := v.headerNotice(r.vols.Count()); msg != "" {
 			r.note(msg)
 		}
 	}
-	if msg := r.slotNotice(); msg != "" {
-		r.note(msg)
+	if slotNotice != "" {
+		r.note(slotNotice)
 	}
 	if msg := r.manifestNotice(); msg != "" {
 		r.note(msg)
 	}
 }
 
-// slotNotice is the same judgement for the key-slot tables.
+// settleSlots decides which key-slot table is the current one, now that there
+// is a key to tell by, and returns what is wrong with the pair, or "".
 //
-// They need the MAC that the header copies did not: after a key change the two
-// tables legitimately differ, so unlike a header and its mirror, byte-identity
-// says nothing about which of them is intact.
-func (r *Reader) slotNotice() string {
-	switch {
-	case len(r.tables) == 1:
+// The tables need the MAC that the header copies did not. A header copy that
+// differs from the authentic one is damaged, by definition; two tables can
+// differ and both be authentic.
+//
+// That is what a key change leaves when it is cut short between its two writes:
+// the new table in one place, and in the other the one it was to replace, which
+// still opens the container for a key that was just removed. Nothing about it is
+// damaged, so nothing used to be said, and a removed key went on working on a
+// container that verified as healthy.
+//
+// The authentic table of the highest generation is the current one, whichever
+// of them the key came out of. Everything from here on – a listing, a repair,
+// the next key change – works from that one, or it would bring the removed key
+// back.
+func (r *Reader) settleSlots() string {
+	if len(r.tables) == 1 {
 		return "one of the two key-slot tables is unreadable; only one copy of this container's keys is left"
-	case r.using > 0:
-		return "the current key-slot table is damaged; the spare copy was used, which may not list the newest keys"
-	case r.tables[1].Table.Verify(r.keys.Header) != nil:
-		return "the spare key-slot table is damaged; only one copy of this container's keys is left"
 	}
-	return ""
+	first, second := r.tables[0].Table, r.tables[1].Table
+	switch {
+	case first.Verify(r.keys.Header) != nil:
+		return "the current key-slot table is damaged; the spare copy was used, which may not list the newest keys"
+	case second.Verify(r.keys.Header) != nil:
+		return "the spare key-slot table is damaged; only one copy of this container's keys is left"
+	case first.IdenticalTo(second):
+		return ""
+	case first.Generation == second.Generation:
+		// No sequence of key changes writes this. It takes two copies of the
+		// container that were changed separately and then mixed, and nothing
+		// says which of them is the newer – so the one that opened it stands.
+		return "the two key-slot tables are both authentic and list different keys, as though parts of two copies had been mixed; the one this key opened was used"
+	}
+
+	r.using = 0
+	r.staleSlots = true
+	var gone []*crypto.Slot
+	for _, s := range second.Slots {
+		if !holdsSlot(first.Slots, s) {
+			gone = append(gone, s)
+		}
+	}
+	msg := "a key change was cut short, and the key-slot table from before it is still in the file"
+	switch {
+	case !holdsSlot(first.Slots, r.opened):
+		return msg + "; the key used just now was removed by that change and still opens the container"
+	case len(gone) > 0:
+		return msg + "; keys that were removed still open the container: " + slotNames(gone)
+	}
+	return msg
 }
 
-func (r *Reader) unlockWith(secrets []crypto.Unlocker, budget *unlockBudget, cache map[[32]byte]unwrapResult) error {
+// holdsSlot reports whether slots lists this very slot. A rotated passphrase is
+// a new slot under the old label, so only the identifier can tell.
+func holdsSlot(slots []*crypto.Slot, slot *crypto.Slot) bool {
+	for _, s := range slots {
+		if bytes.Equal(s.UUID, slot.UUID) {
+			return true
+		}
+	}
+	return false
+}
+
+// unlockWith is one attempt: the header copy and the key-slot table in use
+// against every secret. authentic reports whether that header copy turned out to
+// be the real one, whatever failed after that.
+func (r *Reader) unlockWith(secrets []crypto.Unlocker, budget *unlockBudget, cache map[[32]byte]unwrapResult) (authentic bool, err error) {
 	var fmk crypto.FMK
 	var policyErr, damagedErr error
-	var opened crypto.SlotType
+	var opened *crypto.Slot
+	var openedSecret int
 	for _, slot := range r.table().Slots {
 		for secretIndex, secret := range secrets {
 			attempt := unwrapAttemptID(r.sb.ContainerUUID, uint32(r.sb.Cipher), slot, secretIndex)
@@ -432,10 +549,10 @@ func (r *Reader) unlockWith(secrets []crypto.Unlocker, budget *unlockBudget, cac
 				continue
 			}
 			if err != nil {
-				return err
+				return false, err
 			}
 			fmk = key
-			opened = slot.Type
+			opened, openedSecret = slot, secretIndex
 			break
 		}
 		if fmk != nil {
@@ -444,25 +561,25 @@ func (r *Reader) unlockWith(secrets []crypto.Unlocker, budget *unlockBudget, cac
 	}
 	if fmk == nil {
 		if damagedErr != nil {
-			return damagedErr
+			return false, damagedErr
 		}
 		if policyErr != nil {
-			return fmt.Errorf("%w; use --allow-expensive-kdf only if these parameters are expected", policyErr)
+			return false, fmt.Errorf("%w; use --allow-expensive-kdf only if these parameters are expected", policyErr)
 		}
-		return fmt.Errorf("%w; this container has %s", crypto.ErrWrongKey, describeSlots(r.table().Slots))
+		return false, fmt.Errorf("%w; this container has %s", crypto.ErrWrongKey, describeSlots(r.table().Slots))
 	}
 
 	keys, err := crypto.Derive(fmk, r.sb.ContainerUUID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := r.sb.Verify(keys); err != nil {
 		keys.Wipe()
-		return err
+		return false, err
 	}
 	if err := r.vols.verifyAll(keys); err != nil {
 		keys.Wipe()
-		return err
+		return true, err
 	}
 	// The writer is checked on the copies the key settled on. A container
 	// someone built from the recipient's public key passes everything above –
@@ -471,33 +588,52 @@ func (r *Reader) unlockWith(secrets []crypto.Unlocker, budget *unlockBudget, cac
 		for _, v := range r.vols.vols {
 			if err := v.sb.VerifyWriter(r.expect); err != nil {
 				keys.Wipe()
-				return fmt.Errorf("%s: %w", filepath.Base(v.path), err)
+				return true, fmt.Errorf("%s: %w", filepath.Base(v.path), err)
 			}
 		}
 	}
 	if err := r.table().Verify(keys.Header); err != nil {
 		keys.Wipe()
-		return err
+		return true, err
 	}
 	r.keys = keys
 
 	if err := r.readManifest(); err != nil {
 		r.keys = nil
 		keys.Wipe()
-		return err
+		return true, err
 	}
 	if err := r.crossCheck(); err != nil {
 		r.keys, r.manifest = nil, nil
 		keys.Wipe()
-		return err
+		return true, err
 	}
-	r.openedWith = opened
+	r.opened, r.openedSecret = opened, openedSecret
 	r.writerChecked = r.expect != nil
-	return nil
+	return true, nil
 }
 
 // OpenedWith is the kind of slot the container was unlocked through.
-func (r *Reader) OpenedWith() crypto.SlotType { return r.openedWith }
+func (r *Reader) OpenedWith() crypto.SlotType {
+	if r.opened == nil {
+		return 0
+	}
+	return r.opened.Type
+}
+
+// OpenedSlot is the slot the container was unlocked through. It is not always
+// among Slots: see StaleSlots.
+func (r *Reader) OpenedSlot() *crypto.Slot { return r.opened }
+
+// OpenedSecret is the position, among the secrets given to Unlock, of the one
+// that opened the container.
+func (r *Reader) OpenedSecret() int { return r.openedSecret }
+
+// StaleSlots reports whether the file still holds the key-slot table from before
+// the last key change, so that a key which was removed or rotated away goes on
+// opening it. That is not damage, and a caller that explains what a notice
+// means has to be able to tell the two apart.
+func (r *Reader) StaleSlots() bool { return r.staleSlots }
 
 // WriterChecked reports whether every volume was found signed by the writer the
 // caller said to expect.
@@ -531,13 +667,19 @@ func (r *Reader) readManifest() error {
 	// file. Bounding it against the size of the whole set would let a truncated
 	// last volume through, to fail further down as a bare read error instead of
 	// as the truncation this check exists to name.
+	//
+	// One whole copy of the manifest is what a file has to reach to. What comes
+	// after it, the second copy and the mirrored header, is stored elsewhere in
+	// this container as well, so a file that stops there has lost redundancy and
+	// not data. It opens, the loss is reported below like that of any other
+	// copy, and a repair writes the end of the file again. Refusing it threw
+	// away a backup that was all there over its last byte – while one that had
+	// lost the mirror to the last byte was accepted.
 	last := r.vols.Last()
-	manifestEnd := r.sb.TailOffset + 2*r.sb.TailLength
-	fileSize := uint64(last.size)
-	partialMirror := fileSize > manifestEnd && fileSize < manifestEnd+format.SuperblockSize
-	if manifestEnd < r.sb.TailOffset || manifestEnd > fileSize || partialMirror {
-		return fmt.Errorf("%s is truncated: its manifest should end at byte %d but the file is %d bytes",
-			filepath.Base(last.path), manifestEnd, last.size)
+	need := r.sb.TailOffset + r.sb.TailLength
+	if need < r.sb.TailOffset || need > uint64(last.size) {
+		return fmt.Errorf("%s is cut short: what it has to hold ends at byte %d, and the file is %d bytes",
+			filepath.Base(last.path), need, last.size)
 	}
 
 	// Both copies are looked at even when the first one opens. The second is
@@ -670,17 +812,18 @@ func describeSlots(slots []*crypto.Slot) string {
 	if len(slots) == 0 {
 		return "no key slots at all"
 	}
-	out := ""
+	return "these key slots: " + slotNames(slots)
+}
+
+func slotNames(slots []*crypto.Slot) string {
+	names := make([]string, len(slots))
 	for i, s := range slots {
-		if i > 0 {
-			out += ", "
-		}
-		out += s.Type.String()
+		names[i] = s.Type.String()
 		if s.Label != "" {
-			out += " (" + s.DisplayLabel() + ")"
+			names[i] += " (" + s.DisplayLabel() + ")"
 		}
 	}
-	return "these key slots: " + out
+	return strings.Join(names, ", ")
 }
 
 // Stream returns the compressed payload, decrypted and authenticated shard by
@@ -695,8 +838,9 @@ func (r *Reader) Stream() (io.Reader, error) {
 		return nil, err
 	}
 	return &shardReader{
-		r:    r,
-		aead: aead,
+		r:      r,
+		aead:   aead,
+		digest: sha256.New(),
 		// The stream's own length, from the manifest: what the shards hold
 		// beyond it is padding and is never handed on.
 		remaining: r.manifest.StreamLength,
@@ -713,6 +857,7 @@ type shardReader struct {
 	scratch []byte
 	pos     int
 	stripe  stripeCache
+	digest  hash.Hash // of the stream as it is handed on
 
 	finished bool
 
@@ -741,9 +886,26 @@ func (s *shardReader) Read(p []byte) (int, error) {
 	if int64(n) > s.remaining {
 		n = int(s.remaining)
 	}
+	s.digest.Write(p[:n])
 	s.pos += n
 	s.remaining -= int64(n)
 	return n, nil
+}
+
+// ErrStreamDigest means that every shard authenticated and what they add up to
+// is still not the stream the manifest describes.
+var ErrStreamDigest = errors.New("the contents are not what this container was written with")
+
+// ErrPadding means that something other than zeros follows the end of the stream.
+var ErrPadding = errors.New("the padding after the end of the stream is not empty; this container was not written by BOND, or was changed by someone who can open it")
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // finish reads what lies beyond the end of the stream before the reader says
@@ -754,15 +916,21 @@ func (s *shardReader) Read(p []byte) (int, error) {
 // authenticated from end to end – a shard nobody looked at is a shard that
 // could hold anything – and because padding that is not zeros is not something
 // this format writes.
+//
+// The stream's digest is compared here too, and it is not a formality. A
+// shard's tag proves that somebody with the master key sealed it, and every key
+// slot hands that key out: whoever can open a container can seal other contents
+// into it, tags and all. What they cannot change along with it, in a container
+// signed by its writer, is the manifest digest under the signature – so this
+// comparison is what "--expect-writer" rests on. Without a file index there are
+// no per-file digests, and it is the only one.
 func (s *shardReader) finish() error {
 	if s.finished {
 		return nil
 	}
 	for {
-		for _, b := range s.buf[min(s.pos, len(s.buf)):] {
-			if b != 0 {
-				return errors.New("the padding after the end of the stream is not empty; this container was not written by BOND")
-			}
+		if !allZero(s.buf[min(s.pos, len(s.buf)):]) {
+			return ErrPadding
 		}
 		if s.index >= s.r.sb.DataShardCount {
 			break
@@ -770,6 +938,11 @@ func (s *shardReader) finish() error {
 		if err := s.next(); err != nil {
 			return err
 		}
+	}
+	if got, want := hex.EncodeToString(s.digest.Sum(nil)), s.r.manifest.StreamSHA256; got != want {
+		return fmt.Errorf("%w: every shard authenticates, but the stream hashes to %s… and the manifest says %s…; "+
+			"someone holding one of its keys changed it, or it went wrong while it was being written",
+			ErrStreamDigest, got[:16], want[:min(16, len(want))])
 	}
 	s.buf, s.pos = nil, 0
 	s.finished = true
@@ -982,6 +1155,11 @@ type Report struct {
 
 	// Unrepairable lists the stripes that lost more than their parity covers.
 	Unrepairable []int
+
+	// DirtyPadding is set when something other than zeros follows the end of the
+	// stream. A restore refuses that, so a check that passed it would be
+	// promising a restore that then fails. No repair changes it.
+	DirtyPadding bool
 }
 
 // ParityRef names one parity shard.
@@ -992,10 +1170,10 @@ type ParityRef struct {
 
 // Healthy reports whether nothing was found wrong.
 func (rep Report) Healthy() bool {
-	return len(rep.DamagedShards) == 0 && len(rep.DamagedParity) == 0 && rep.StreamMatches
+	return !rep.Damaged() && rep.StreamMatches && !rep.DirtyPadding
 }
 
-// Damaged reports whether anything at all needs repair.
+// Damaged reports whether any shard needs repair.
 func (rep Report) Damaged() bool {
 	return len(rep.DamagedShards) > 0 || len(rep.DamagedParity) > 0
 }
@@ -1037,6 +1215,9 @@ func (r *Reader) Verify(progress func(shard, total uint64)) (Report, error) {
 		n := min(remaining, int64(len(plain)))
 		digest.Write(plain[:n])
 		remaining -= n
+		if !allZero(plain[n:]) {
+			rep.DirtyPadding = true
+		}
 		if progress != nil {
 			progress(i+1, r.sb.DataShardCount)
 		}

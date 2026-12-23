@@ -23,6 +23,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+
+	"github.com/patrickbergner/bond/internal/fileuse"
 )
 
 // Tool is an extracted 7-Zip ready to run. It is safe for concurrent use; the
@@ -48,15 +50,15 @@ func Shared() (*Tool, error) {
 // Extract writes the embedded binary into a fresh private directory under
 // parent (or the system temporary directory when parent is empty).
 func Extract(parent string) (*Tool, error) {
-	dir, err := os.MkdirTemp(parent, "bond-7z-")
+	// Owner-only: the helper is executable, and a copy of it that others can
+	// write to would be a way to have BOND run someone else's code – with the
+	// operator's rights, and with every byte of the backup passing through it.
+	if parent == "" {
+		parent = os.TempDir()
+	}
+	dir, err := makePrivateDir(parent, "bond-7z-")
 	if err != nil {
 		return nil, fmt.Errorf("creating a directory for the 7-Zip helper: %w", err)
-	}
-	// Owner-only: the helper is executable, and a world-writable copy of it
-	// would be a way to have BOND run someone else's code.
-	if err := os.Chmod(dir, 0o700); err != nil {
-		os.RemoveAll(dir)
-		return nil, err
 	}
 
 	path := filepath.Join(dir, binaryName)
@@ -102,12 +104,13 @@ func (t *Tool) Version(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("the embedded 7-Zip did not run: %s", bytes.TrimSpace(out.Bytes()))
 }
 
-// Close removes the extracted binary.
+// Close removes the extracted binary. Every process started from it has to have
+// ended: Windows does not delete a program that is running.
 func (t *Tool) Close() error {
 	if t == nil || t.dir == "" {
 		return nil
 	}
-	return os.RemoveAll(t.dir)
+	return fileuse.Retry(func() error { return os.RemoveAll(t.dir) })
 }
 
 // Command builds an invocation of the helper. Arguments are passed as an argv

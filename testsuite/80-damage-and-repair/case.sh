@@ -105,25 +105,32 @@ bond_fail repair --allow-unencrypted "$SUBJECT"
 expect_err "cannot be repaired from the recovery data in the container"
 assert_missing "$CASE_TMP/subject-huge.repaired.bond"
 
-step "a restore from it is refused, and nothing it did write is quietly wrong"
+step "a restore from it is refused, says how far it got, and leaves only whole files"
 bond_fail restore --allow-unencrypted "$SUBJECT" --to "$CASE_TMP/restored-huge"
-expect_no_out "match the digests recorded at backup time"
+expect_out "FAILED"
+expect_err "fails authentication"
 # A restore is a stream, so a refusal partway through can leave files on disk.
-# What must never happen is a file that looks finished and holds the wrong
-# bytes: anything of the right length has to be the right length's worth of the
-# right content.
-if [ -d "$CASE_TMP/restored-huge" ]; then
+# Each of them has to be exactly what was backed up. The one that was being
+# written when it stopped must not be there: under its real name, nothing would
+# tell it from the others.
+only_whole_files() {
+    local rel
+    [ -d "$1" ] || return 0
     while IFS= read -r rel; do
         [ -n "$rel" ] || continue
-        original="$src/${rel#*/}"
-        [ -f "$original" ] ||
+        [ -f "$src/${rel#*/}" ] ||
             fail "a refused restore left $rel behind, and it is not a file that was backed up"
-        if [ "$(file_bytes "$CASE_TMP/restored-huge/$rel")" -eq "$(file_bytes "$original")" ]; then
-            cmp -s "$CASE_TMP/restored-huge/$rel" "$original" ||
-                fail "a refused restore wrote $rel at its full length with the wrong bytes in it"
-        fi
-    done < <( cd "$CASE_TMP/restored-huge" && find . -type f | sed 's|^\./||' | LC_ALL=C sort )
-fi
+        cmp -s "$1/$rel" "$src/${rel#*/}" ||
+            fail "a refused restore left $rel behind with $(file_bytes "$1/$rel") of its $(file_bytes "$src/${rel#*/}") bytes, or the wrong ones"
+    done < <( cd "$1" && find . -type f | sed 's|^\./||' | LC_ALL=C sort )
+}
+only_whole_files "$CASE_TMP/restored-huge"
+
+step "a refused restore over a good copy leaves the good copy"
+mkdir -p "$CASE_TMP/restored-over"
+cp -r "$src" "$CASE_TMP/restored-over/data"
+bond_fail restore --allow-unencrypted "$SUBJECT" --to "$CASE_TMP/restored-over" --overwrite
+assert_trees_equal "$src" "$CASE_TMP/restored-over/data"
 
 # ---------------------------------------------------------------------------
 
@@ -204,6 +211,22 @@ damage_header "$SUBJECT"
 bond_fail repair --allow-unencrypted "$SUBJECT"
 assert_missing "$CASE_TMP/subject-occupied.repaired.bond"
 assert_missing "$CASE_TMP/subject-occupied.repaired.bond.partial"
+
+step "a container that lost only its last bytes is reported, still restores, and is repaired"
+# What ends a file is the second copy of something each time: the mirrored
+# header, and before it the second manifest. An upload that lost a byte of that
+# has lost no data.
+for lost in 1 4095 4200; do
+    fresh_copy "tail-$lost"
+    truncate_by "$SUBJECT" "$lost"
+    bond_fail verify --allow-unencrypted "$SUBJECT"
+    expect_out "the mirrored header at the end is damaged"
+    expect_out "repairable  yes – run: bond repair"
+    bond_ok repair --allow-unencrypted "$SUBJECT"
+    assert_files_identical "$CASE_TMP/subject-tail-$lost.repaired.bond" "$pristine"
+done
+bond_ok restore --allow-unencrypted "$SUBJECT" --to "$CASE_TMP/restored-tail"
+assert_trees_equal "$src" "$CASE_TMP/restored-tail/data"
 
 step "a truncated container is refused: a short file is never a complete backup"
 fresh_copy short

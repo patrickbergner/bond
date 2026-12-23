@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/patrickbergner/bond/internal/config"
 	"github.com/patrickbergner/bond/internal/crypto"
 	"github.com/patrickbergner/bond/internal/ui"
 )
@@ -53,11 +54,33 @@ Creates key material. Nothing is overwritten: if the file exists, keygen stops.
                           restore refuse containers it did not sign. It opens
                           nothing.
 
-  --label <text>          A note stored beside the slot, shown by "bond keys list".
+  --label <text>          A note stored beside the slot, shown by "bond keys list";
+                          up to 64 bytes.
 `)
 	}
-	if _, err := parseFlags(fs, args); err != nil {
+	operands, err := parseFlags(fs, args)
+	if err != nil {
 		return err
+	}
+	// Each of these makes one kind of key. The first one named used to be made
+	// and the rest dropped, so a card that was asked for in the same breath as a
+	// key file was never written, and nothing said so.
+	var named []string
+	for _, kind := range []struct{ flag, path string }{
+		{"--keyfile", keyfile}, {"--recovery-card", card}, {"--recipient", recipient}, {"--signing-key", signing},
+	} {
+		if kind.path != "" {
+			named = append(named, kind.flag)
+		}
+	}
+	if len(named) > 1 {
+		return badUsage("keygen makes one key at a time, and %s were given; run it once for each", strings.Join(named, " and "))
+	}
+	if len(operands) > 0 {
+		return badUsage("keygen takes no positional arguments, and does not know what to do with %q", operands[0])
+	}
+	if err := config.CheckLabel(label); err != nil {
+		return badUsage("%v", err)
 	}
 
 	switch {
@@ -114,9 +137,6 @@ func writeRecoveryCard(path, label string, printable bool) error {
 	if printable {
 		body = recoveryCardText(key, public, label)
 	}
-	if err := writeSecret(path, []byte(body), 0o600); err != nil {
-		return err
-	}
 
 	// An ML-KEM-1024 public key is a couple of kilobytes, which is no use on a
 	// terminal. It goes in a file ready to paste into the control file.
@@ -127,7 +147,7 @@ func writeRecoveryCard(path, label string, printable bool) error {
 	snippet += " }\n"
 
 	pubPath := path + ".pub"
-	if err := writeSecret(pubPath, []byte(snippet), 0o644); err != nil {
+	if err := writePair(path, []byte(body), pubPath, []byte(snippet)); err != nil {
 		return err
 	}
 
@@ -200,9 +220,35 @@ func publicFingerprint(public string) string {
 	return fmt.Sprintf("%x", sum[:8])
 }
 
+// writePair writes the two halves of a key, or neither.
+//
+// They are worth something only together. With a public half left over from an
+// earlier key – the card is printed and deleted as told, its .pub stays – the new
+// secret used to be written first, and then the command failed. What lay there
+// afterwards looked like a pair: a control file with that .pub in it locked
+// every backup to the old card, and the new one in the safe opened none.
+func writePair(secretPath string, secret []byte, publicPath string, public []byte) error {
+	for _, path := range []string{secretPath, publicPath} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("%s already exists; refusing to overwrite key material. Nothing was written: "+
+				"choose another name, or move that file away if the key it belongs to is still in use", path)
+		}
+	}
+	if err := writeSecret(secretPath, secret, 0o600); err != nil {
+		return err
+	}
+	if err := writeSecret(publicPath, public, 0o644); err != nil {
+		os.Remove(secretPath) // created just now, and of no use to anybody
+		return err
+	}
+	return nil
+}
+
 // writeSecret refuses to overwrite. Key material that is silently replaced is
-// key material that silently stops opening old backups.
-func writeSecret(path string, data []byte, mode os.FileMode) error {
+// key material that silently stops opening old backups. A file it could not
+// finish is removed: half a key is not a key, and would be in the way of the
+// next attempt.
+func writeSecret(path string, data []byte, mode os.FileMode) (err error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
@@ -213,7 +259,12 @@ func writeSecret(path string, data []byte, mode os.FileMode) error {
 		}
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		f.Close()
+		if err != nil {
+			os.Remove(path)
+		}
+	}()
 	if _, err := f.Write(data); err != nil {
 		return err
 	}

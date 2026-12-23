@@ -87,6 +87,28 @@ rm -f "$gone/archive-2026.bond.003" "$gone/archive-2026.bond.003.sha384"
 bond_fail restore --allow-unencrypted "$gone/archive-2026.bond" --to "$CASE_TMP/restored-gone"
 expect_err "003"
 
+step "a last volume that never arrived is noticed by the quick check too, which goes by names"
+# A gap in the numbers shows. The end of a set does not: what is there looks
+# like a shorter set, and every file of it matches its checksum.
+late="$CASE_TMP/late"
+cp -r "$moved" "$late"
+last_volume="$(volumes_of "$late/archive-2026.bond" | tail -n 1)"
+rm -f "$last_volume" "$last_volume.sha384"
+bond_fail verify "$late/archive-2026.bond" --quick
+expect_err "$(basename "$last_volume")"
+
+step "a first volume whose header says it is the only one does not lose the rest"
+# One flipped bit makes 1 out of 3, 5 and 9. The mirror at the end of the same
+# file has the right number, and so has every other volume.
+alone="$CASE_TMP/alone"
+cp -r "$moved" "$alone"
+printf '\001' >"$CASE_TMP/.one"
+overwrite_at "$alone/archive-2026.bond.001" 156 "$CASE_TMP/.one"
+bond_ok restore --allow-unencrypted "$alone/archive-2026.bond" --to "$CASE_TMP/restored-alone"
+assert_trees_equal "$src" "$CASE_TMP/restored-alone/data"
+bond_fail verify --allow-unencrypted "$alone/archive-2026.bond"
+expect_out "the header at the front of archive-2026.bond.001 is damaged"
+
 step "a truncated volume is refused: a short file is never a complete volume"
 short="$CASE_TMP/short"
 cp -r "$moved" "$short"
@@ -144,6 +166,22 @@ bond_ok verify --allow-unencrypted "$repaired"
 expect_out "OK"
 bond_ok restore --allow-unencrypted "$repaired" --to "$CASE_TMP/restored-repaired"
 assert_trees_equal "$src" "$CASE_TMP/restored-repaired/data"
+
+step "a repair whose working name is the set it reads is refused, and the set survives"
+# What a crash leaves behind is called .partial, and the name to give it back is
+# the obvious one – which makes the repair assemble its copy under .partial.
+crashed="$CASE_TMP/crashed"
+mkdir -p "$crashed"
+while IFS= read -r v; do
+    cp "$v" "$crashed/archive-2026.bond.partial.${v##*.}"
+done < <(volumes_of "$damaged/archive-2026.bond")
+bond_fail repair --allow-unencrypted "$crashed/archive-2026.bond.partial" --out "$crashed/archive-2026.bond"
+expect_err "is the container being read"
+while IFS= read -r v; do
+    assert_files_identical "$v" "$crashed/archive-2026.bond.partial.${v##*.}"
+done < <(volumes_of "$damaged/archive-2026.bond")
+bond_ok repair --allow-unencrypted "$crashed/archive-2026.bond.partial" --out "$crashed/rescued.bond"
+bond_ok verify --allow-unencrypted "$crashed/rescued.bond"
 
 step "a damaged header in one volume is survived by that volume's own mirror"
 hdr="$CASE_TMP/header"

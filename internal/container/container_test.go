@@ -261,9 +261,8 @@ func TestUnlockBudgetCapsDerivationCount(t *testing.T) {
 // is admitted in full, so no legitimate container is ever refused for asking
 // too much in total.
 func TestBudgetAdmitsAFullTableOfDefaultProfileSlots(t *testing.T) {
-	const maxSlots = 32 // internal/format.maxSlots
 	budget := &unlockBudget{policy: crypto.DefaultKDFPolicy}
-	for i := range maxSlots {
+	for i := range format.MaxSlots {
 		if err := budget.admit(crypto.DefaultKDF); err != nil {
 			t.Fatalf("slot %d of a full default-profile table was refused: %v", i, err)
 		}
@@ -271,7 +270,7 @@ func TestBudgetAdmitsAFullTableOfDefaultProfileSlots(t *testing.T) {
 }
 
 // The limit exists for hostile input and must never fire on a container BOND
-// itself wrote. The format allows maxSlots slots; a container using more than a
+// itself wrote. The format allows format.MaxSlots slots; a container using more than a
 // handful of them with the default profile is unusual but entirely legitimate,
 // and the passphrase that opens it may well be the last one tried.
 func TestManyDefaultPassphraseSlotsStillOpen(t *testing.T) {
@@ -624,19 +623,26 @@ func TestTruncatedContainerIsRefused(t *testing.T) {
 	rand.Read(payload)
 	path := build(t, payload, Options{ShardSize: 8192})
 
-	info, _ := os.Stat(path)
-	if err := os.Truncate(path, info.Size()-1000); err != nil {
+	// One byte short of the first manifest copy, which is the least a container
+	// has to hold. TestTruncationIsNeverSilent covers what lies on either side.
+	probe := openUnlocked(t, path)
+	need := int64(probe.Superblock().TailOffset + probe.Superblock().TailLength)
+	probe.Close()
+	if err := os.Truncate(path, need-1); err != nil {
 		t.Fatal(err)
 	}
 
 	r, err := Open(path)
 	if err != nil {
-		// Losing the mirror outright is an acceptable way to fail here.
-		return
+		t.Fatal(err)
 	}
 	defer r.Close()
-	if err := r.Unlock(crypto.Passphrase(testPass)); err == nil {
-		t.Error("a truncated container unlocked as if it were whole")
+	err = r.Unlock(crypto.Passphrase(testPass))
+	if err == nil {
+		t.Fatal("a truncated container unlocked as if it were whole")
+	}
+	if !strings.Contains(err.Error(), "cut short") {
+		t.Errorf("error = %v, want it to say that the file is cut short", err)
 	}
 }
 
@@ -958,11 +964,11 @@ func TestPublishNoClobberClosesNamespaceRace(t *testing.T) {
 
 func TestPublicationRefusesCrossFilesystemPreflight(t *testing.T) {
 	dir := t.TempDir()
-	original := validateMoveFilesystem
-	validateMoveFilesystem = func(string, string) error { return errors.New("injected cross-filesystem layout") }
-	t.Cleanup(func() { validateMoveFilesystem = original })
+	original := moveNoReplace
+	moveNoReplace = func(string, string) error { return errors.New("injected cross-filesystem layout") }
+	t.Cleanup(func() { moveNoReplace = original })
 	err := ValidatePublication(filepath.Join(dir, "work"), filepath.Join(dir, "out", "backup.bond"))
-	if err == nil || !strings.Contains(err.Error(), "atomic moves") {
+	if err == nil || !strings.Contains(err.Error(), "atomic move") {
 		t.Fatalf("ValidatePublication error = %v, want an atomic-move refusal", err)
 	}
 }

@@ -41,12 +41,12 @@ not a system backup and not a sync tool, and these limits are worth knowing befo
   each run reads everything and writes a new container, and deleting old ones is yours to do.
 - **One container is one stream.** Restoring a single file reads the container from the start, so `--include` costs
   the time of a full restore.
-- **Not stored, and so not restored:** owners and groups, ACLs, extended attributes, Windows attributes and
+- **Not restored:** owners and groups, the setuid and setgid bits, ACLs, extended attributes, Windows attributes and
   alternate data streams, hard links (each name is stored as its own file), sparse regions (stored in full), and
   anything that is not a file or directory. A symlink is stored as what it points to, or left out.
 - **No snapshot is taken.** Files are read as they are while the backup runs. One that changes underneath is stored
-  as it was read, with a warning; an open database or mail store may come back inconsistent. Back those up from a
-  dump or a snapshot.
+  as it was read, with a warning if its size or modification time gives the change away; an open database or mail store
+  may come back inconsistent. Back those up from a dump or a snapshot.
 - **One file protects against damage, not against loss.** Parity rebuilds a container that storage has corrupted. It
   does nothing about a container that was deleted, or replaced by an older one that was valid when it was written;
   keep two copies in two places. The full list is in [NERDME.md §10](NERDME.md#10-threat-model).
@@ -121,11 +121,18 @@ writing anything. `--verbose` adds one line per decision naming the rule respons
 gets tuned against a real tree.
 
 Interrupting a run with Ctrl-C or SIGTERM ends it cleanly: whatever was being assembled is removed from the working
-directory and nothing half-written is published. A second interrupt ends the process at once.
+directory, nothing half-written is published, and the last line says what was finished before – the containers of earlier
+targets, or the files already restored. A second interrupt ends the process at once.
 
-A passphrase is asked for at the terminal. For unattended runs, `--passphrase-file <path>` is the recommended form;
-`--passphrase-env <name>` and `--passphrase <text>` also work, the last with a warning, because a command line is
-visible to every other process and lands in shell history.
+A path that cannot be read stops the backup of its target. `--ignore-errors` carries on without it, also when the file
+opens and only its contents cannot be read, or when it is gone by the time it is its turn; the run still fails at its
+end, so that nobody takes the container for a complete one.
+
+A passphrase is asked for at the terminal. For unattended runs, `--passphrase-file <path>` is the recommended form: the
+first line of a text file, in UTF-8 or in the UTF-16 that Windows PowerShell writes. `--passphrase-env <name>` and
+`--passphrase <text>` also work, the last with a warning, because a command line is visible to every other process and
+lands in shell history. A key given to `bond backup` that none of its targets would use is an error, since the container
+would not open with it.
 
 `selftest` is the per-platform check. BOND is cross-compiled for five platforms from one of them, so most of what it
 ships can never be run by whoever built it: this command unpacks the embedded 7-Zip, pushes a real archive through
@@ -137,10 +144,13 @@ Four ways into a container, and any number of them at once. All wrap the same ma
 rotating one writes **128 KiB**, both copies of the key-slot table – the same work on a one-terabyte backup as on a
 one-megabyte one. Only `bond rekey` re-encrypts anything, and it says so before it starts.
 
-A removed or rotated key stops opening the container as soon as the command returns. It still opens any copy of the
-file made before that, because the master key underneath has not changed; when an old copy and an old key may be in
-the same hands, `bond rekey` is the answer. A key change also rewrites the first volume's checksum file, so
-`bond verify --quick` goes on passing.
+A removed or rotated key stops opening the container as soon as the command returns. (Should the machine lose power in
+the middle of it, `bond verify` reports that the change was not finished, and `bond repair` finishes it.) It still opens
+any copy of the file made before that, because the master key underneath has not changed; when an old copy and an old
+key may be in the same hands, `bond rekey` is the answer. A key change also rewrites the first volume's checksum file,
+so `bond verify --quick` goes on passing – unless that file did not match before, in which case it is left alone and the
+command says so. `bond keys rotate-passphrase` replaces the passphrase the container was opened with; `--slot` names
+another one.
 
 `bond rekey` shares no key with the container it reads, so it is told what the new one opens with: `--new-passphrase`,
 `--new-keyfile <path>`, `--new-recipient <public key>`, in any combination, and a passphrase is asked for when none
@@ -160,7 +170,8 @@ cannot read it**. Print the card, put it in a safe, delete it from the machine. 
 terminal; redirected into a file or a log, its output names the card file and leaves the key out. Restoring is
 `bond restore backup.bond --to ./restored --recovery-key "BOND-R1-…"`; case and hyphens do not matter, and the letters
 that get misread – I, L, O – are accepted and corrected. A key that is too short, too long, or fails its checksum is
-refused with a message that says which, before anything is tried against the container.
+refused with a message that says which, before anything is tried against the container. `keygen` never writes one half
+of a pair beside the other half of an older one: if `card.txt.pub` is still there, it stops and writes nothing.
 
 What the public key cannot do is vouch for a backup. Anyone who has it can write a container the card opens, so a
 container with only recipient slots is confidential but not attributable: someone who knows the public key could
@@ -178,7 +189,8 @@ bond verify  backup.bond --quick --expect-writer writer.key.pub     # needs no d
 A container the writer did not sign is refused before anything is restored. The second line is the check for a
 monitoring job: it proves every volume is what the writer wrote, with no key that could open any of them – which a
 checksum file, sitting beside the container and as easy to replace, cannot. The writer key opens nothing; a machine
-holding one can vouch for its backups and still cannot read them.
+holding one can vouch for its backups and still cannot read them. The key slots are the one part no signature covers,
+because every key change rewrites them; the check makes sure that both copies can be read and agree.
 
 An unencrypted container (`encryptionMethod: NONE`) stores its key inside itself, and opens only with
 `--allow-unencrypted`. BOND never takes that route on its own: which slots a container lists is read before anything
@@ -197,7 +209,7 @@ whose unusual costs are expected.
 `maxVolumeBytes` splits a container into numbered files, for object stores that cap a single upload. Each volume
 carries its own header – twice, once at each end of the file – and its own checksum file, so any one of them finds the
 rest and none of them is a single flipped bit away from being unreadable: `bond restore backup.bond.003` works as well
-as starting from the first, and `bond verify --quick` checks every volume of the set.
+as starting from the first, and `bond verify --quick` checks every volume of the set and that none is missing.
 
 A volume never splits a shard, so the shards of a split container are cut to fit: no volume is larger than
 `maxVolumeBytes`, whatever `shardBytes` says. The one exception is the last volume of a backup with a very large file
@@ -209,7 +221,8 @@ index, which may run over by the size of that index.
 inflicts on it. `bond verify` locates the damage and says whether it can be rebuilt; `bond repair` rebuilds it into a
 **new** file, leaving the damaged one untouched. The repaired copy is assembled under a working name, verified in
 full, and only then given its name, so a repair that fails or is interrupted leaves nothing that looks like a
-container.
+container. That working name is the new one plus `.partial`, for backups and rekeyed copies as well; a repair that would
+have to delete the container it reads, because that is what it is called, is refused.
 
 `bond restore` uses the recovery data as well: a shard that fails while it is being read is rebuilt in memory, the
 restore completes, and its summary says the container is damaged and wants `bond repair`. A recovery does not have to
@@ -217,7 +230,8 @@ wait for a second full copy of the backup to be written first.
 
 `bond verify` exits non-zero for anything short of full health. That includes a container whose payload is whole but
 which opened on its last copy of a header, a key-slot table or the manifest: nothing is lost yet, the next fault
-there loses everything, and `bond repair` puts the copy back without needing any recovery data.
+there loses everything, and `bond repair` puts the copy back without needing any recovery data. A file that lost its last
+few bytes on the way is such a container too, because what stands at the end is a second copy.
 
 The capacity is **per stripe**, not per container. At 10% a stripe is 20 data shards protected by 2 parity shards, so
 any two losses out of twenty are recoverable – and a container of a thousand shards survives a hundred losses if they
@@ -248,7 +262,9 @@ to do once.
 
 `bond restore backup.bond --to ./somewhere` writes everything into a directory of your choosing. That directory should
 be empty: a file that is already there stops the restore unless `--overwrite` is given, because an occupied
-destination usually means the wrong one was named.
+destination usually means the wrong one was named. With it, each file is replaced once its new content is complete, so a
+restore that fails halfway has not cost you the copy you had. A file whose contents could not be restored to the end is
+not left behind under its name.
 
 Every shard is authenticated as it is read, so nothing that failed its tag reaches the decompressor; a shard rebuilt
 from the recovery data has to pass the same tag. Every archive
@@ -260,7 +276,13 @@ Each restored file is then hashed and compared with the digest recorded when it 
 reports how many matched. `--include` restores a subset but still reads and hashes the whole archive, because a
 container is one sealed stream and checking only the part asked for would leave the rest unexamined — so a partial
 restore costs the time of a full one, and a digest that does not match anywhere fails it. The count reported as
-verified is the files actually written.
+verified is the files actually written. `--include` takes a file or a directory as `bond list` shows it, and a name that
+matches nothing is an error, not an empty restore.
+
+Permission bits come back as they were, on directories too, also for the parents of a file picked with `--include`.
+Windows has none, so a backup made there records 0644 and 0755, or 0444 and 0555 for what is read-only. BOND 2.4.0 and
+earlier recorded 0666 and 0777 there: after restoring one of those containers on Linux or macOS, take the write
+permission back with `chmod -R go-w`.
 
 ### The restore drill
 
@@ -293,7 +315,8 @@ A JSON file listing targets and the settings that govern them. Unless `--config`
 
 [config.sample.json](config.sample.json) is a worked example, and
 [schema/bond-config.schema.json](schema/bond-config.schema.json) is a JSON Schema, so an editor can validate it while
-you type. Unknown keys are a load error: a misspelled filter would otherwise silently widen a backup.
+you type. Unknown keys are a load error, and so is a key given twice in one object: a misspelled filter, or one that a
+second list further down replaces, would otherwise silently widen a backup.
 
 `outputPath`, `workPath`, `signingKey` and the `path` of a key slot take the placeholders `{{HOME}}`, `{{TOOL_DIR}}`
 (the directory holding the binary), `{{CONFIG_DIR}}` (the directory holding the control file), `{{TARGET_ID}}`,
@@ -303,8 +326,15 @@ binary. Anywhere else – typically with an installed binary, whose directory is
 that would fall back on them is refused before the first target, naming the setting to add. The sample sets both to
 `{{CONFIG_DIR}}`, which is the same place in the portable layout and a writable one for an installed binary.
 
+Neither may lie inside a source, unless the source's filters leave it out: every backup would hold all the ones before it.
+Such a target is refused, with the `excludedPaths` line that settles it. The two have to be on one filesystem, because a
+finished container is moved from one to the other in a single step – in Docker, inside one mounted volume. BOND tries that
+move before it starts, and if it fails at the end all the same, the finished container stays in `workPath` and the message
+says where.
+
 Each source is a directory tree plus filters, all matched against the source-relative path with `/` separators
-(case-insensitively on Windows and macOS):
+(case-insensitively on Windows and macOS, and everywhere without regard to whether an accented letter is stored as one
+character or as two):
 
 | Filter | Meaning |
 |---|---|
@@ -346,6 +376,17 @@ comes from [VERSION](VERSION).
 
 The embedded binaries are **not** committed. `tools/fetch` downloads a release pinned in
 [tools/manifest.json](tools/manifest.json). `go:embed` then builds each one into the binary for its platform.
+
+A release comes with `SHA256SUMS.txt`, and releases after 2.4.0 are signed, archives and checksums, by the workflow that
+built them, with a record of the commit they were built from. To check a download, the second line with the GitHub CLI:
+
+```
+sha256sum --check --ignore-missing SHA256SUMS.txt
+gh attestation verify bond-<version>-<platform>.zip --repo patrickbergner/bond
+```
+
+The first finds a download that broke on the way. The second also finds one that somebody replaced along with its
+checksum.
 
 ## How it is tested
 

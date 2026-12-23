@@ -139,6 +139,13 @@ func Create(path string, opts Options) (*Writer, error) {
 		}
 		slots = append(slots, slot)
 	}
+	// The tables are written last, by Finish, and that is where one slot too
+	// many or a label that is too long used to come to light: after the whole
+	// backup had been compressed and encrypted, and with nothing to show for it.
+	// Rendering a table costs nothing, so it is done once before the first byte.
+	if _, err := (&format.SlotTable{Generation: 1, Slots: slots}).Marshal(nil); err != nil {
+		return nil, fmt.Errorf("the key slots of this container cannot be stored: %w", err)
+	}
 
 	vols, err := newVolumeWriter(path, opts.MaxVolumeBytes)
 	if err != nil {
@@ -471,6 +478,9 @@ func (w *Writer) Destroy() {
 
 // Volumes is how many files the container was written to.
 func (w *Writer) Volumes() int { return w.vols.Count() }
+
+// Paths lists the files as they are named while the container is being written.
+func (w *Writer) Paths() []string { return w.vols.Paths() }
 
 // Publish moves a finished container to an unused destination namespace.
 func (w *Writer) Publish(dst string) ([]string, error) {

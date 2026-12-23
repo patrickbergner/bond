@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -492,7 +493,7 @@ func TestKeyChangeOnASplitContainerLeavesThePayloadAlone(t *testing.T) {
 		t.Fatalf("expected a split container, got %d volume", r.Volumes())
 	}
 
-	before, err := PayloadDigest(r.Paths())
+	before, err := PayloadDigest(r.Paths(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -516,7 +517,7 @@ func TestKeyChangeOnASplitContainerLeavesThePayloadAlone(t *testing.T) {
 	if err := again.Unlock(crypto.KeyfileSecret(make([]byte, crypto.KeyLen))); err != nil {
 		t.Fatalf("the slot added to a split container does not open it: %v", err)
 	}
-	nowDigest, err := PayloadDigest(again.Paths())
+	nowDigest, err := PayloadDigest(again.Paths(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -716,4 +717,214 @@ func TestSetBaseDoesNotMistakeANameForAVolume(t *testing.T) {
 	if got := SetBase(filepath.Join(dir, "absent.bond.004")); got != filepath.Join(dir, "absent.bond") {
 		t.Errorf("a path that does not exist goes by its name, got %s", got)
 	}
+}
+
+// splitOf writes a set of exactly this many volumes and returns its base name.
+//
+// One shard is all that fits into each, and even the last volume holds more than
+// the head of a container takes up. That size is the point: in a smaller set a
+// header that wrongly says "one volume" contradicts itself and does not parse, so
+// the reader is never led astray by it and a test that damages one proves nothing.
+func splitOf(t *testing.T, volumes int, signer *crypto.WriterPrivate) (string, []byte) {
+	t.Helper()
+	const shard = 200 << 10 // leaves the last one room for the padding of the stream
+	const limit = format.PayloadOffset + format.SuperblockSize + shard
+	payload := make([]byte, (volumes-1)*(shard-crypto.TagLen)+format.PayloadOffset)
+	rand.Read(payload)
+	base := filepath.Join(t.TempDir(), "set.bond")
+	w, err := Create(base, Options{ShardSize: shard, MaxVolumeBytes: limit, Signer: signer,
+		Keys: []KeySpec{{Secret: crypto.Passphrase(testPass), KDF: fastKDF}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Destroy()
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Finish(&format.Manifest{}); err != nil {
+		t.Fatal(err)
+	}
+	if w.Volumes() != volumes {
+		t.Fatalf("the set has %d volumes, want %d", w.Volumes(), volumes)
+	}
+	return base, payload
+}
+
+// The volume count decides how many files are opened, and it is read before
+// anything can authenticate it. One flipped bit makes 1 out of 3, 5 or 9, and
+// the first volume was then opened as though it were the whole container.
+func TestNoSingleBitInTheVolumeCountLosesTheSet(t *testing.T) {
+	const volumeCount = 156
+	for _, volumes := range []int{1, 2, 3, 5} {
+		base, payload := splitOf(t, volumes, nil)
+		first := base + VolumeSuffix(0)
+		f, err := os.OpenFile(first, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for off := int64(volumeCount); off < volumeCount+4; off++ {
+			var b [1]byte
+			if _, err := f.ReadAt(b[:], off); err != nil {
+				t.Fatal(err)
+			}
+			for bit := range 8 {
+				if _, err := f.WriteAt([]byte{b[0] ^ 1<<bit}, off); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{base, first} {
+					r, err := Open(name)
+					if err != nil {
+						t.Fatalf("%d volumes, bit %d at %d: %v", volumes, bit, off, err)
+					}
+					if err := r.Unlock(crypto.Passphrase(testPass)); err != nil {
+						t.Errorf("%d volumes, bit %d at %d: %v", volumes, bit, off, err)
+					} else if len(r.Notices()) == 0 {
+						t.Errorf("%d volumes, bit %d at %d: the damaged header is not reported", volumes, bit, off)
+					} else if got := readAll(t, r); !bytes.Equal(got, payload) {
+						t.Errorf("%d volumes, bit %d at %d: the payload did not come back", volumes, bit, off)
+					}
+					r.Close()
+				}
+			}
+			if _, err := f.WriteAt(b[:], off); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// With the count damaged and a volume gone as well, the file that is missing is
+// the news. That one header copy is damaged is true and explains nothing.
+func TestMissingVolumeIsNamedDespiteADamagedCount(t *testing.T) {
+	writer := writerKey(t, 0x73)
+	base, _ := splitOf(t, 3, writer)
+	corruptTo(t, base+VolumeSuffix(0), 156, 1)
+	if err := os.Remove(base + VolumeSuffix(2)); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(base)
+	if err == nil {
+		err = r.Unlock(crypto.Passphrase(testPass))
+		r.Close()
+	}
+	_, signedErr := VerifySigned(base, writer.Public())
+	for _, err := range []error{err, signedErr} {
+		if err == nil || !strings.Contains(err.Error(), "set.bond.003 is missing") {
+			t.Errorf("error = %v, want the missing volume named", err)
+		}
+	}
+}
+
+func corruptTo(t *testing.T, path string, offset int64, value byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteAt([]byte{value}, offset); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Found by name, a set is as long as the files that are there. What is missing
+// from its end leaves no gap, and only the headers can tell.
+func TestCheckCompleteGoesByTheHeaders(t *testing.T) {
+	check := func(t *testing.T, base, want string) {
+		t.Helper()
+		paths, err := VolumeFiles(base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = CheckComplete(paths)
+		switch {
+		case want == "" && err != nil:
+			t.Errorf("a complete set was refused: %v", err)
+		case want != "" && (err == nil || !strings.Contains(err.Error(), want)):
+			t.Errorf("error = %v, want it to say %q", err, want)
+		}
+	}
+
+	base, _ := splitOf(t, 4, nil)
+	check(t, base, "")
+	check(t, build(t, []byte("one file"), Options{ShardSize: 8192}), "")
+
+	other, _ := splitOf(t, 4, nil)
+	if err := copyFile(other+VolumeSuffix(1), base+VolumeSuffix(1)); err != nil {
+		t.Fatal(err)
+	}
+	check(t, base, "different containers")
+
+	short, _ := splitOf(t, 12, nil)
+	for i := 11; i > 2; i-- {
+		if err := os.Remove(short + VolumeSuffix(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(t, short, "in 12 files and only 3 are here; missing: set.bond.004, set.bond.005")
+	check(t, short, "set.bond.011 and 1 more")
+
+	// Down to the first volume alone, which by its name could be a set of one.
+	os.Remove(short + VolumeSuffix(2))
+	os.Remove(short + VolumeSuffix(1))
+	check(t, short, "only 1 are here")
+
+	swapped, _ := splitOf(t, 3, nil)
+	for _, move := range [][2]string{{".002", ".tmp"}, {".003", ".002"}, {".tmp", ".003"}} {
+		if err := os.Rename(swapped+move[0], swapped+move[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(t, swapped, "have been renamed")
+
+	stray, _ := splitOf(t, 3, nil)
+	if err := copyFile(stray+VolumeSuffix(1), stray+VolumeSuffix(3)); err != nil {
+		t.Fatal(err)
+	}
+	check(t, stray, "the ones past set.bond.003 do not belong to it")
+
+	// Damage that the checksum was taken over, whether the header still parses
+	// or not.
+	for name, at := range map[string]struct {
+		offset int64
+		value  byte
+	}{"the volume count": {156, 1}, "the magic number": {0, 'X'}} {
+		damaged, _ := splitOf(t, 3, nil)
+		corruptTo(t, damaged+VolumeSuffix(1), at.offset, at.value)
+		t.Log(name)
+		check(t, damaged, "one of the two header copies in set.bond.002 is damaged")
+	}
+
+	junk := filepath.Join(t.TempDir(), "junk.bond")
+	if err := os.WriteFile(junk, make([]byte, 100_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(t, junk, "not a BOND container")
+
+	// Another format is not damage, and says nothing about the set.
+	old := build(t, []byte("one file"), Options{ShardSize: 8192})
+	info, err := os.Stat(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptTo(t, old, 8, 1)
+	corruptTo(t, old, info.Size()-format.SuperblockSize+8, 1)
+	var version *format.VersionError
+	if err := CheckComplete([]string{old}); !errors.As(err, &version) || version.Major != 1 {
+		t.Errorf("a container of format 1.0 gave %v, want a VersionError", err)
+	}
+	// Among files of this format it does not belong, and that is something wrong.
+	mixed, _ := splitOf(t, 2, nil)
+	if err := CheckComplete([]string{mixed + VolumeSuffix(0), old}); err == nil || errors.As(err, &version) {
+		t.Errorf("a set of two formats gave %v, want an error that is not a VersionError", err)
+	}
+}
+
+func copyFile(from, to string) error {
+	data, err := os.ReadFile(from)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(to, data, 0o600)
 }

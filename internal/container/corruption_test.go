@@ -241,22 +241,117 @@ func TestTruncationIsNeverSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := r.Superblock()
+	r.Close()
+	firstManifestEnds := int64(sb.TailOffset + sb.TailLength)
+
+	// By stride across the container, and byte by byte around the three places
+	// where the answer could change.
+	size := int64(len(pristine))
+	lengths := []int64{}
+	for length := int64(0); length < size; length += 997 {
+		lengths = append(lengths, length)
+	}
+	for _, edge := range []int64{firstManifestEnds, firstManifestEnds + int64(sb.TailLength), size} {
+		for length := edge - 3; length <= edge+3 && length < size; length++ {
+			lengths = append(lengths, length)
+		}
+	}
+
 	cut := filepath.Join(t.TempDir(), "cut.bond")
-	survivors := 0
-	for length := int64(0); length < int64(len(pristine)); length += 997 {
+	refusedCount, survivors := 0, 0
+	for _, length := range lengths {
 		if err := os.WriteFile(cut, pristine[:length], 0o644); err != nil {
 			t.Fatal(err)
 		}
-		switch result, detail := attempt(cut, key, payload); result {
-		case silent:
-			t.Errorf("truncated to %d of %d bytes: read as healthy but gave back different data – %s", length, len(pristine), detail)
-		case survived:
+		result, detail := attempt(cut, key, payload)
+		switch {
+		case result == silent:
+			t.Errorf("cut to %d of %d bytes: read as healthy but gave back different data – %s", length, size, detail)
+		case length < firstManifestEnds && result != refused:
+			t.Errorf("cut to %d of %d bytes, before the first manifest copy ends at %d: it opened", length, size, firstManifestEnds)
+		case length >= firstManifestEnds && result != survived:
+			t.Errorf("cut to %d of %d bytes: refused with everything in it that is needed – %s", length, size, detail)
+		case result == refused:
+			refusedCount++
+		default:
 			survivors++
-			t.Errorf("truncated to %d of %d bytes: read as healthy, which cannot be right", length, len(pristine))
+			if n := noticesOf(t, cut, key); len(n) == 0 {
+				t.Errorf("cut to %d of %d bytes: it opened and said nothing about what it has lost", length, size)
+			}
 		}
 	}
-	if survivors == 0 {
-		t.Logf("every truncation of the container was refused")
+	t.Logf("%d prefixes refused; %d that had lost only spare copies opened and said so", refusedCount, survivors)
+}
+
+func noticesOf(t *testing.T, path string, key []byte) []string {
+	t.Helper()
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if err := r.Unlock(crypto.KeyfileSecret(key)); err != nil {
+		t.Fatal(err)
+	}
+	return r.Notices()
+}
+
+// The last bytes of a container are spare copies, and an upload that lost them
+// has lost no data. The file has to open, say what is missing, and come out of a
+// repair whole – whether one byte is gone or the whole mirror with part of the
+// second manifest.
+func TestLostTailIsReportedAndRepaired(t *testing.T) {
+	payload := make([]byte, 40_000)
+	rand.New(rand.NewSource(59)).Read(payload)
+	key := bytes.Repeat([]byte{0x3d}, crypto.KeyLen)
+
+	for _, lost := range []int64{1, 1000, format.SuperblockSize - 1, format.SuperblockSize, format.SuperblockSize + 50} {
+		t.Run(fmt.Sprintf("%d bytes", lost), func(t *testing.T) {
+			path := build(t, payload, Options{ShardSize: 8192, Keys: []KeySpec{{Secret: crypto.KeyfileSecret(key)}}})
+			pristine, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(path, int64(len(pristine))-lost); err != nil {
+				t.Fatal(err)
+			}
+
+			r, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if err := r.Unlock(crypto.KeyfileSecret(key)); err != nil {
+				t.Fatalf("a container short of its last %d bytes was refused: %v", lost, err)
+			}
+			if len(r.Notices()) == 0 {
+				t.Error("nothing said that the end of the file is missing")
+			}
+			if got := readAll(t, r); !bytes.Equal(got, payload) {
+				t.Error("the payload did not come back")
+			}
+
+			report, err := r.Verify(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixed := filepath.Join(t.TempDir(), "fixed.bond")
+			if _, err := Repair(context.Background(), r, fixed, report, nil); err != nil {
+				t.Fatalf("Repair: %v", err)
+			}
+			got, err := os.ReadFile(fixed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, pristine) {
+				t.Error("the repaired container is not the one that was cut")
+			}
+		})
 	}
 }
 

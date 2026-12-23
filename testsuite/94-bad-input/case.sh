@@ -56,6 +56,20 @@ step "a passphrase file is read as its first line, so a trailing newline is not 
 printf '%s\n' "$BOND_TEST_PASS" >"$CASE_TMP/pass.txt"
 bond_ok list "$container" --passphrase-file "$CASE_TMP/pass.txt"
 
+step "a passphrase file is text, in whichever encoding the editor or the shell saved it"
+# "..." > pass.txt in Windows PowerShell writes UTF-16, and some editors put a
+# mark in front of UTF-8. The passphrase is what the file says and not its bytes:
+# the day the file is gone, it is typed.
+printf '\357\273\277%s\r\n' "$BOND_TEST_PASS" >"$CASE_TMP/pass-marked.txt"
+bond_ok list "$container" --passphrase-file "$CASE_TMP/pass-marked.txt"
+{
+    printf '\377\376'
+    printf '%s\n' "$BOND_TEST_PASS" | od -An -v -tx1 | tr -s ' ' '\n' | grep . | while read -r byte; do
+        printf "\\x$byte\\000"
+    done
+} >"$CASE_TMP/pass-utf16.txt"
+bond_ok list "$container" --passphrase-file "$CASE_TMP/pass-utf16.txt"
+
 step "a passphrase on the command line works, and warns that it should not have been"
 bond_ok list "$container" --passphrase "$BOND_TEST_PASS"
 expect_err "visible to other processes"
@@ -108,6 +122,14 @@ config_write "$cfg"
 bond_fail backup --config "$cfg" --passphrase-env BOND_TEST_PASS
 expect_err "compresionLevel"
 
+step "a key given twice is an error as well: JSON would keep the last one and say nothing"
+config_new "$out" "$work"
+config_target vault "$src" '"excludedPaths": ["one"], "excludedPaths": ["two"]'
+config_write "$cfg"
+bond_fail backup --config "$cfg" --passphrase-env BOND_TEST_PASS
+expect_err "excludedPaths"
+expect_err "given twice"
+
 step "a control file that is not JSON at all says where it went wrong"
 echo 'targets: everything' >"$cfg"
 bond_fail backup --config "$cfg"
@@ -126,6 +148,26 @@ mkdir -p "$CASE_TMP/nowhere"
     fail "a backup with no control file anywhere should not have succeeded"
 grep -q 'no control file found' "$CASE_TMP/.nowhere-err" ||
     fail "the message did not say that no control file was found: $(cat "$CASE_TMP/.nowhere-err")"
+
+step "a backup that would read what it writes is refused, with the line that settles it"
+inside="$CASE_TMP/own-source"
+mkdir -p "$inside"
+echo 'content' >"$inside/file.txt"
+config_new "$inside/backups" "$work"
+config_setting '"encryptionMethod": "NONE"'
+config_target own "$inside"
+config_write "$cfg"
+bond_fail backup --config "$cfg" --dry-run
+expect_out '"excludedPaths": [ "backups" ]'
+bond_fail backup --config "$cfg"
+expect_out '"excludedPaths": [ "backups" ]'
+assert_missing "$inside/backups"
+config_new "$inside/backups" "$work"
+config_setting '"encryptionMethod": "NONE"'
+config_target own "$inside" '"excludedPaths": [ "backups" ]'
+config_write "$cfg"
+bond_ok backup --config "$cfg"
+container_in "$inside/backups" >/dev/null
 
 step "a source path that does not exist stops the run and names the path"
 config_new "$out" "$work"
@@ -207,6 +249,11 @@ bond_ok restore "$container" --to "$CASE_TMP/restored-twice" --passphrase-env BO
 bond_fail restore "$container" --to "$CASE_TMP/restored-twice" --passphrase-env BOND_TEST_PASS
 bond_ok restore "$container" --to "$CASE_TMP/restored-twice" --overwrite --passphrase-env BOND_TEST_PASS
 assert_trees_equal "$src" "$CASE_TMP/restored-twice/data"
+
+step "picking something that is not in the backup is an error, and nothing is written"
+bond_fail restore "$container" --to "$CASE_TMP/restored-nothing" --include data/no-such-directory --passphrase-env BOND_TEST_PASS
+expect_err "data/no-such-directory"
+assert_missing "$CASE_TMP/restored-nothing"
 
 step "a destination whose parent does not exist is created rather than refused"
 bond_ok restore "$container" --to "$CASE_TMP/a/b/c/restored" --passphrase-env BOND_TEST_PASS

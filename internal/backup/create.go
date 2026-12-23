@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"github.com/patrickbergner/bond/internal/config"
 	"github.com/patrickbergner/bond/internal/container"
 	"github.com/patrickbergner/bond/internal/crypto"
+	"github.com/patrickbergner/bond/internal/fileuse"
 	"github.com/patrickbergner/bond/internal/format"
 	"github.com/patrickbergner/bond/internal/parity"
 	"github.com/patrickbergner/bond/internal/sevenzip"
@@ -44,7 +46,20 @@ type CreateOptions struct {
 
 	OnEntry   func(archive.Entry)
 	OnWarning func(path, msg string)
+
+	// OnProblem decides about a path that cannot be read, whether that shows when
+	// the tree is listed or only when the file is. Returning nil carries on
+	// without it; without a function the backup stops there.
 	OnProblem func(path string, err error) error
+}
+
+// writesTo lists the directories this backup writes to, which none of its
+// sources may contain.
+func (o *CreateOptions) writesTo() []source.WriteDir {
+	return []source.WriteDir{
+		{What: "output", Path: filepath.Dir(o.OutputPath)},
+		{What: "work", Path: o.WorkDir},
+	}
 }
 
 // CreateResult reports what was written.
@@ -87,6 +102,9 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := source.CheckWriteDirs(specs, opts.writesTo()); err != nil {
+		return nil, err
+	}
 	plan, err := parity.For(opts.Settings.RecoveryPercent)
 	if err != nil {
 		return nil, err
@@ -99,7 +117,7 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 		return nil, err
 	}
 
-	work := filepath.Join(opts.WorkDir, filepath.Base(opts.OutputPath)+".partial")
+	work := filepath.Join(opts.WorkDir, filepath.Base(opts.OutputPath)+container.StagingSuffix)
 	w, err := container.Create(work, container.Options{
 		ShardSize:       shardSize,
 		Keys:            opts.Keys,
@@ -113,7 +131,8 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 	}
 	defer w.Destroy()
 	// Anything that goes wrong from here leaves no trace: the partial file is
-	// removed and the destination is never touched.
+	// removed and the destination is never touched. That ends where the container
+	// is finished and has passed its checks.
 	finished := false
 	defer func() {
 		if !finished {
@@ -132,10 +151,23 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 		if opts.Tool == nil {
 			return nil, fmt.Errorf("compression was asked for but no 7-Zip is available")
 		}
-		compressor, err = opts.Tool.XZWriter(ctx, w, sevenzip.Options{Level: opts.Settings.CompressionLevel})
+		running, stop := context.WithCancel(ctx)
+		defer stop()
+		compressor, err = opts.Tool.XZWriter(running, w, sevenzip.Options{Level: opts.Settings.CompressionLevel})
 		if err != nil {
 			return nil, err
 		}
+		// 7-Zip writes into the container from a process of its own, and on a
+		// failure it has to be gone before the container is. It used to go on
+		// until BOND ended: writing into what was being removed, and keeping its
+		// program in use, which Windows then does not delete. Every backup that
+		// stopped at an unreadable file left a copy in the temporary directory.
+		defer func() {
+			if !finished {
+				stop()
+				compressor.Close()
+			}
+		}()
 		sink = compressor
 	}
 
@@ -146,6 +178,7 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 		FollowSymlinks: opts.Settings.FollowSymlinks,
 		OnProblem:      opts.OnProblem,
 		OnWarning:      opts.OnWarning,
+		WritesTo:       opts.writesTo(),
 	}
 	stats, err := walker.Walk(specs, func(e source.Entry) error {
 		if err := ctx.Err(); err != nil {
@@ -163,7 +196,22 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 		if opts.OnEntry != nil {
 			opts.OnEntry(entry)
 		}
-		return tw.Add(entry)
+		err := tw.Add(entry)
+		// The walk has opened this file once already, so what fails here is a
+		// file that has gone since, or that opens and does not let itself be
+		// read. That is as much an unreadable path as any the walk finds, and
+		// the same rule decides about it.
+		var unreadable *archive.SourceError
+		if !errors.As(err, &unreadable) || opts.OnProblem == nil {
+			return err
+		}
+		if err := opts.OnProblem(e.Abs, unreadable.Err); err != nil {
+			return err
+		}
+		if unreadable.Stored {
+			return nil
+		}
+		return source.ErrSkipped
 	})
 	if err != nil {
 		return nil, err
@@ -185,11 +233,11 @@ func Create(ctx context.Context, opts CreateOptions) (*CreateResult, error) {
 	if err := w.Validate(work); err != nil {
 		return nil, fmt.Errorf("the completed staging container fails authenticated readback: %w", err)
 	}
+	finished = true
 	paths, err := w.Publish(opts.OutputPath)
 	if err != nil {
-		return nil, fmt.Errorf("publishing the container: %w", err)
+		return nil, container.KeptInStaging(err, w.Paths(), opts.OutputPath)
 	}
-	finished = true
 	if err := w.Validate(paths[0]); err != nil {
 		return nil, fmt.Errorf("the published container fails authenticated readback: %w", err)
 	}
@@ -289,24 +337,9 @@ func confirmReadable(path string, keys []container.KeySpec) error {
 //
 // Without parity there is no stripe to fill and the configured size stands.
 func shardSizeFor(opts CreateOptions, specs []source.Spec, plan parity.Plan) (int64, error) {
-	configured := opts.Settings.ShardBytes
-
-	// A volume never splits a shard, so one that is larger than a volume's
-	// payload budget makes every volume larger than maxVolumeBytes – silently,
-	// and the object store the limit was set for then refuses the upload. The
-	// shard is cut to fit instead. A parity shard is one tag longer than a data
-	// shard, which is what the 16 bytes are for.
-	if opts.Settings.MaxVolumeBytes > 0 {
-		limit, err := container.VolumePayloadLimit(opts.Settings.MaxVolumeBytes)
-		if err != nil {
-			return 0, err
-		}
-		fits := (limit - crypto.TagLen) / 4096 * 4096
-		if fits < minShardBytes {
-			return 0, fmt.Errorf("maxVolumeBytes of %d cannot hold a single shard of the smallest size (%d bytes)",
-				opts.Settings.MaxVolumeBytes, minShardBytes)
-		}
-		configured = min(configured, fits)
+	configured, err := fitShard(opts.Settings.ShardBytes, opts.Settings.MaxVolumeBytes)
+	if err != nil {
+		return 0, err
 	}
 	if !plan.Enabled() {
 		return configured, nil
@@ -314,13 +347,20 @@ func shardSizeFor(opts CreateOptions, specs []source.Spec, plan parity.Plan) (in
 
 	// Errors are ignored here: this walk only estimates, and the real one
 	// still applies the caller's policy about what an unreadable path means.
+	// The exception is a source that contains what is being written, which no
+	// policy allows and which is better found now than in the middle of the run.
 	var estimate int64
 	walker := &source.Walker{
 		FollowSymlinks: opts.Settings.FollowSymlinks,
 		OnProblem:      func(string, error) error { return nil },
+		WritesTo:       opts.writesTo(),
 	}
 	stats, err := walker.Walk(specs, func(source.Entry) error { return nil })
-	if err == nil {
+	var inside *source.SelfInclusionError
+	switch {
+	case errors.As(err, &inside):
+		return 0, err
+	case err == nil:
 		estimate = stats.Bytes
 	}
 
@@ -330,6 +370,30 @@ func shardSizeFor(opts CreateOptions, specs []source.Spec, plan parity.Plan) (in
 
 // minShardBytes is the smallest shard a backup is written with.
 const minShardBytes = 64 << 10
+
+// fitShard cuts a shard to what one volume can hold.
+//
+// A volume never splits a shard, so one that is larger than a volume's payload
+// budget makes every volume larger than the limit – silently, and the object
+// store the limit was set for then refuses the upload. Everything that writes a
+// container under a limit has to come through here: rekey once did not, and
+// answered a limit of 2 MB with volumes of 4.3. A parity shard is one tag longer
+// than a data shard, which is what the 16 bytes are for.
+func fitShard(shard, maxVolumeBytes int64) (int64, error) {
+	if maxVolumeBytes <= 0 {
+		return shard, nil
+	}
+	limit, err := container.VolumePayloadLimit(maxVolumeBytes)
+	if err != nil {
+		return 0, err
+	}
+	fits := (limit - crypto.TagLen) / 4096 * 4096
+	if fits < minShardBytes {
+		return 0, fmt.Errorf("maxVolumeBytes of %d cannot hold a single shard of the smallest size (%d bytes)",
+			maxVolumeBytes, minShardBytes)
+	}
+	return min(shard, fits), nil
+}
 
 // archiveKind translates between the two packages' entry kinds. They happen to
 // use the same order, but writing it out means a new kind in one of them
@@ -439,87 +503,96 @@ func SidecarAlgorithm(path string) string {
 	return ""
 }
 
-// RefreshSidecar recomputes the checksum file of a container file that has
-// just been changed in place, which is what a key change does to the first
-// volume. Without it the checksum goes on describing bytes that are no longer
-// there, and the next quick check reports an intact container as damaged.
-//
-// It returns "" when the file has no checksum file: none is invented.
-func RefreshSidecar(path string) (string, error) {
+// Sidecar is the checksum file beside a container file, as it stands on disk.
+type Sidecar struct {
+	Path      string
+	Algorithm string
+
+	container string
+	recorded  string
+}
+
+// ReadSidecar reads the checksum file beside a container file. It returns nil
+// when there is none.
+func ReadSidecar(path string) (*Sidecar, error) {
 	algorithm := SidecarAlgorithm(path)
 	if algorithm == "" {
-		return "", nil
+		return nil, nil
 	}
-	sum, err := hashFile(path, algorithm)
+	s := &Sidecar{Path: path + "." + strings.ToLower(algorithm), Algorithm: algorithm, container: path}
+	data, err := os.ReadFile(s.Path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	sidecar := path + "." + strings.ToLower(algorithm)
-	line := fmt.Sprintf("%s  %s\n", sum, filepath.Base(path))
+	s.recorded, _, _ = strings.Cut(strings.TrimSpace(string(data)), " ")
+	return s, nil
+}
+
+// NewHash starts a digest of the kind this checksum file holds.
+func (s *Sidecar) NewHash() hash.Hash {
+	switch s.Algorithm {
+	case config.HashSHA256:
+		return sha256.New()
+	case config.HashSHA384:
+		return sha512.New384()
+	default:
+		return sha512.New()
+	}
+}
+
+// Matches reports whether h, fed with the container file, comes to what the
+// checksum file records.
+func (s *Sidecar) Matches(h hash.Hash) bool {
+	return hex.EncodeToString(h.Sum(nil)) == s.recorded
+}
+
+// Replace makes the checksum file record h.
+//
+// It is for a container file that was just changed in place, which is what a key
+// change does to the first volume: without it the checksum goes on describing
+// bytes that are no longer there, and the next quick check reports an intact
+// container as damaged. The caller has to have seen the old one match before the
+// change. A checksum taken of a damaged file vouches for the damage, and the
+// check that would have found it passes from then on.
+func (s *Sidecar) Replace(h hash.Hash) error {
+	line := fmt.Sprintf("%x  %s\n", h.Sum(nil), filepath.Base(s.container))
 
 	// Written beside the old one and renamed over it, so an interruption leaves
 	// either checksum file whole rather than half of one.
-	tmp := sidecar + ".new"
+	tmp := s.Path + ".new"
 	if err := os.WriteFile(tmp, []byte(line), 0o644); err != nil {
-		return "", err
+		return err
 	}
-	if err := os.Rename(tmp, sidecar); err != nil {
+	if err := fileuse.Retry(func() error { return os.Rename(tmp, s.Path) }); err != nil {
 		os.Remove(tmp)
-		return "", err
+		return err
 	}
-	return sidecar, nil
+	return nil
 }
 
 // CheckSidecar re-hashes a container and compares it with its checksum file.
 // It needs no key, which makes it the check to run straight after an upload or
 // a download.
 func CheckSidecar(path string) (string, error) {
-	for _, c := range []struct {
-		ext string
-		alg string
-	}{
-		{".sha256", config.HashSHA256},
-		{".sha384", config.HashSHA384},
-		{".sha512", config.HashSHA512},
-	} {
-		data, err := os.ReadFile(path + c.ext)
-		if err != nil {
-			continue
-		}
-		want, _, _ := strings.Cut(strings.TrimSpace(string(data)), " ")
-
-		got, err := hashFile(path, c.alg)
-		if err != nil {
-			return "", err
-		}
-		if got != want {
-			return "", fmt.Errorf("%s does not match %s\n  recorded %s\n  actual   %s",
-				filepath.Base(path), filepath.Base(path+c.ext), want, got)
-		}
-		return c.alg, nil
+	s, err := ReadSidecar(path)
+	if err != nil {
+		return "", err
 	}
-	return "", fmt.Errorf("no checksum file next to %s", filepath.Base(path))
-}
-
-func hashFile(path, algorithm string) (string, error) {
-	var h hash.Hash
-	switch algorithm {
-	case config.HashSHA256:
-		h = sha256.New()
-	case config.HashSHA384:
-		h = sha512.New384()
-	case config.HashSHA512:
-		h = sha512.New()
-	default:
-		return "", fmt.Errorf("unknown hash algorithm %q", algorithm)
+	if s == nil {
+		return "", fmt.Errorf("no checksum file next to %s", filepath.Base(path))
 	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	h := s.NewHash()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	if !s.Matches(h) {
+		return "", fmt.Errorf("%s does not match %s\n  recorded %s\n  actual   %x",
+			filepath.Base(path), filepath.Base(s.Path), s.recorded, h.Sum(nil))
+	}
+	return s.Algorithm, nil
 }

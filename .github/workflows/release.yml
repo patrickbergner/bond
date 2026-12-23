@@ -5,15 +5,24 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+# Building a release means running code: this repository's, its dependencies',
+# and two test suites. None of it needs to write anything, so the job that does
+# it has a token that can only read. Publishing takes a token that can change
+# releases, and an identity to sign with; those belong to a second job, which
+# runs nothing that came out of the first and only looks at the files.
 permissions:
-  contents: write # gh release create
+  contents: read
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
@@ -95,19 +104,65 @@ jobs:
           if-no-files-found: error
           compression-level: 0 # the payload is already-compressed archives
 
-      # Gated on the tag, so a workflow_dispatch run is a full rehearsal –
-      # build, suite, package, artifacts – that publishes nothing.
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/')
+  # Gated on the tag, so a workflow_dispatch run is a full rehearsal –
+  # build, suite, package, artifacts – that publishes nothing.
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # gh release create
+      id-token: write # the identity the attestation is signed with
+      attestations: write # where the attestation is stored
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: bond-${{ needs.build.outputs.version }}
+          path: dist
+
+      # The version and the files come from a job this one does not rely on, so
+      # both are held against the tag and against each other first.
+      - name: Check what was handed over
         env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          archives=(dist/bond-"$VERSION"-*.zip)
-          if [ "${#archives[@]}" -ne 5 ]; then
-            echo "error: expected 5 archives in dist/, found ${#archives[@]}" >&2
-            printf '  %s\n' "${archives[@]}" >&2
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "error: the build says it is version '$VERSION', and the tag is $GITHUB_REF_NAME" >&2
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" "${archives[@]}" dist/SHA256SUMS.txt \
-            --title "BOND $VERSION" --generate-notes
+          cd dist
+          archives="$(for platform in linux-amd64 linux-arm64 macos-arm64 windows-amd64 windows-arm64; do
+            echo "bond-$VERSION-$platform.zip"
+          done)"
+          present="$(find . -mindepth 1 ! -name SHA256SUMS.txt -printf '%P\n' | LC_ALL=C sort)"
+          listed="$(awk '{ print $2 }' SHA256SUMS.txt | tr -d '*' | LC_ALL=C sort)"
+          if [ "$present" != "$archives" ] || [ "$listed" != "$archives" ]; then
+            echo "error: expected five archives and the checksums of exactly those, and found:" >&2
+            ls -l >&2
+            cat SHA256SUMS.txt >&2
+            exit 1
+          fi
+          sha256sum --check --strict SHA256SUMS.txt
+
+      # SHA256SUMS.txt is as easy to replace as the archives beside it. This
+      # signs all six files with this workflow's identity and records which
+      # commit they were built from. To check a download:
+      #   gh attestation verify <file> --repo patrickbergner/bond
+      - name: Sign the archives and their checksums
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            dist/bond-*.zip
+            dist/SHA256SUMS.txt
+
+      # There is no checkout here, so gh is told the repository. --verify-tag
+      # keeps it from making up a tag of its own should this one be gone.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/bond-"$VERSION"-*.zip dist/SHA256SUMS.txt \
+            --verify-tag --title "BOND $VERSION" --generate-notes

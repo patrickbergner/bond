@@ -7,6 +7,7 @@ import (
 	"hash"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/patrickbergner/bond/internal/format"
@@ -161,6 +162,70 @@ func (w *volumeWriter) roll() error {
 	w.files = append(w.files, vf)
 	w.cur = vf
 	return nil
+}
+
+// StagingSuffix is what a container is called while it is being assembled: its
+// own name and this. A file that still carries it was never published.
+const StagingSuffix = ".partial"
+
+// CheckStaging refuses to assemble a container under a name that belongs to one
+// of the files being read for it.
+//
+// A leftover under a staging name is deleted before anything is written there
+// (createStaging), and after a crash that leftover can be the only copy of a
+// backup. "bond repair backup.bond.partial --out backup.bond" is the natural
+// thing to type then, and it deleted the container it was about to read, volume
+// by volume: 18 MB in 23 files became 16 empty ones. Every new container that is
+// made from another one asks here first, before it creates anything.
+func CheckStaging(staging string, sources []string) error {
+	dir, err := os.Stat(filepath.Dir(staging))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // nothing in there to delete
+		}
+		return err
+	}
+	name := foldFileName(filepath.Base(staging))
+	for i, source := range sources {
+		base := foldFileName(filepath.Base(source))
+		clash := false
+		if base == name || numberedVolumeOf(name, base) {
+			beside, err := os.Stat(filepath.Dir(source))
+			if err != nil {
+				return err
+			}
+			clash = os.SameFile(dir, beside)
+		}
+		// And the same file under another spelling, such as an 8.3 short name.
+		for _, candidate := range []string{staging, staging + VolumeSuffix(i)} {
+			clash = clash || sameFile(candidate, source)
+		}
+		if clash {
+			return fmt.Errorf("%s is the container being read, and its name is the one the new copy would be assembled under, "+
+				"so writing the copy would delete it; rename it first, or choose another name with --out", source)
+		}
+	}
+	return nil
+}
+
+func sameFile(a, b string) bool {
+	ia, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	ib, err := os.Stat(b)
+	return err == nil && os.SameFile(ia, ib)
+}
+
+// foldFileName makes names comparable the way the usual filesystem of this
+// system compares them. It only has to be good enough to notice a clash that
+// was typed in another case: where it says "the same" about two different
+// files, the answer is a refusal and not a loss.
+func foldFileName(name string) string {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return strings.ToLower(name)
+	}
+	return name
 }
 
 // createStaging creates a staging file that did not exist a moment ago.
@@ -376,17 +441,99 @@ func (w *volumeWriter) Publish(dst string) ([]string, error) {
 }
 
 var (
-	moveNoReplace          = renameNoReplace
-	syncDirectory          = syncDir
-	validateMoveFilesystem = validateSameFilesystem
+	moveNoReplace = renameNoReplace
+	syncDirectory = syncDir
 )
 
-// ValidatePublication proves the staging and destination directories can use
-// one-filesystem atomic moves, and that no part of the requested output
-// namespace already exists. Callers do this before writing the payload;
-// Publish repeats it to close ordinary races.
+// ValidatePublication proves that a file can be moved from the staging directory
+// into the destination, and that no part of the requested output namespace
+// already exists. Callers do this before writing the payload; Publish checks
+// the namespace again to close ordinary races.
 func ValidatePublication(stagingDir, dst string) error {
-	return validatePublication(stagingDir, dst, nil)
+	if err := validatePublication(stagingDir, dst, nil); err != nil {
+		return err
+	}
+	if err := probeMove(stagingDir, filepath.Dir(dst)); err != nil {
+		return fmt.Errorf("a finished container is put in place by one atomic move, and nothing can be moved that way from %s to %s: %w; "+
+			"the two have to be on one filesystem, which in Docker means inside one mounted volume",
+			stagingDir, filepath.Dir(dst), err)
+	}
+	return nil
+}
+
+// probeMove finds out whether a finished file can be moved from one directory to
+// the other, by moving an empty one.
+//
+// Comparing device numbers looks like the same question and is not. Two bind
+// mounts of one disk, which is what two volumes of a Docker container usually
+// are, carry the same device number and refuse a rename between them. A backup
+// passed that check, ran for hours, and failed at its very last step. Only a
+// rename answers for a rename.
+func probeMove(from, to string) error {
+	if filepath.Clean(from) == filepath.Clean(to) {
+		return nil
+	}
+	f, err := os.CreateTemp(from, ".bond-probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	// Under another name, because the two can be one directory by way of a link,
+	// and the file would then be in its own way.
+	moved := filepath.Join(to, filepath.Base(name)+"-moved")
+	if err := moveNoReplace(name, moved); err != nil {
+		os.Remove(name)
+		return err
+	}
+	// A destination that takes files and never lets go of them, as storage
+	// guarded against ransomware does, is a good place for a backup. An empty
+	// file left behind there is no reason to refuse it.
+	_ = os.Remove(moved)
+	return nil
+}
+
+// KeptError is the error for a container that was finished and checked and then
+// could not be published.
+//
+// The files stay where they were assembled. They used to be deleted like any
+// other failed run's, which turned hours of work that had succeeded into
+// nothing over a move that had not – and with them went the one thing the
+// operator could still have used, by moving it by hand.
+type KeptError struct {
+	Paths []string // the files, still under their staging names
+	Dst   string   // where they were to go
+	Cause error
+}
+
+func (e *KeptError) Error() string {
+	msg := fmt.Sprintf("the container is complete and checked, but could not be moved to %s: %v\n", e.Dst, e.Cause)
+	if n := len(e.Paths); n > 1 {
+		return msg + fmt.Sprintf("it was kept, as the %d files from %s to %s; to use it, move them to %s and take %q out of their names",
+			n, e.Paths[0], filepath.Base(e.Paths[n-1]), filepath.Dir(e.Dst), StagingSuffix)
+	}
+	return msg + fmt.Sprintf("it was kept as %s; to use it, move it there under that name", e.Paths[0])
+}
+
+func (e *KeptError) Unwrap() error { return e.Cause }
+
+// KeptInStaging builds a KeptError out of the staged files that are still there.
+// When none is, the failure came after the last move and there is nothing to
+// point at.
+func KeptInStaging(cause error, staged []string, dst string) error {
+	var kept []string
+	for _, path := range staged {
+		if _, err := os.Lstat(path); err == nil {
+			kept = append(kept, path)
+		}
+	}
+	if len(kept) == 0 {
+		return fmt.Errorf("publishing the container: %w", cause)
+	}
+	return &KeptError{Paths: kept, Dst: dst, Cause: cause}
 }
 
 // validatePublication takes the paths the caller is about to move, so the
@@ -403,13 +550,7 @@ func validatePublication(stagingDir, dst string, ours []string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := outputNamespaceAvailable(dst, ours); err != nil {
-		return err
-	}
-	if err := validateMoveFilesystem(stagingDir, filepath.Dir(dst)); err != nil {
-		return fmt.Errorf("publication requires atomic moves within one filesystem: %w", err)
-	}
-	return nil
+	return outputNamespaceAvailable(dst, ours)
 }
 
 // sidecarSuffixes are the checksum files WriteSidecar can produce. They are part

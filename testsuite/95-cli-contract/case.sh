@@ -64,6 +64,16 @@ bond_usage keys
 expect_err "keys needs a subcommand"
 bond_usage keys nonesuch "$container"
 
+step "2 also covers a key that nothing in the run would use"
+# The operator who gives a key file believes that it opens the result. This
+# control file says NONE, so it would not.
+head -c 32 /dev/urandom >"$CASE_TMP/unused.key"
+bond_usage backup --config "$cfg" --keyfile "$CASE_TMP/unused.key"
+expect_err "would not open what is written"
+bond_usage keygen --keyfile "$CASE_TMP/a.key" --recovery-card "$CASE_TMP/a.txt"
+expect_err "one key at a time"
+assert_missing "$CASE_TMP/a.key"
+
 step "1 means the work failed, and an option bond does not have is one of those"
 # Recorded because it is easy to expect otherwise: an unknown flag comes from
 # the flag package rather than from bond's own usage checks, so it is a failure

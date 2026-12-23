@@ -11,8 +11,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
-	"time"
+
+	"github.com/patrickbergner/bond/internal/fileuse"
 )
 
 // ExtractOptions govern a restore.
@@ -26,7 +26,9 @@ type ExtractOptions struct {
 	// skipped without being read.
 	Include func(archivePath string) bool
 
-	// Overwrite replaces files that already exist at the destination.
+	// Overwrite replaces files that already exist at the destination. Each one
+	// is replaced as a whole, by a new file that takes its name once it is
+	// complete, and never written over in place.
 	Overwrite bool
 
 	// OnEntry, if set, is called for each entry restored.
@@ -64,10 +66,13 @@ type MetadataIssue struct {
 	Err       error
 }
 
-// Variables make the two best-effort directory metadata operations available
-// to deterministic failure-injection tests. File metadata deliberately uses
-// os directly because a file metadata failure must remain immediately fatal.
+// Variables make the directory operations available to deterministic tests: the
+// two best-effort metadata ones to fail on purpose, and the creation to be
+// watched on a system that has no permissions to look at afterwards. File
+// metadata deliberately uses os directly because a file metadata failure must
+// remain immediately fatal.
 var (
+	makeDirectory    = os.Mkdir
 	chmodDirectory   = os.Chmod
 	chtimesDirectory = os.Chtimes
 )
@@ -78,9 +83,11 @@ var (
 // aborts the whole restore rather than being skipped: an archive containing a
 // path that tries to escape is not a backup with one bad entry, it is a
 // backup that cannot be trusted.
-func Extract(ctx context.Context, r io.Reader, opts ExtractOptions) (ExtractStats, error) {
-	var stats ExtractStats
-
+//
+// When it returns an error, the entries counted in the stats are on disk and
+// complete. The one it was working on is not there: a file that was cut off
+// would sit under its real name looking like all the others.
+func Extract(ctx context.Context, r io.Reader, opts ExtractOptions) (stats ExtractStats, err error) {
 	dest, err := filepath.Abs(opts.Dest)
 	if err != nil {
 		return stats, err
@@ -89,16 +96,12 @@ func Extract(ctx context.Context, r io.Reader, opts ExtractOptions) (ExtractStat
 		return stats, err
 	}
 
-	// Directory modes and times are applied at the end, deepest first: a
-	// directory restored read-only cannot have files written into it, and
-	// creating a file updates its parent's mtime.
-	type pending struct {
-		path    string
-		archive string
-		mode    fs.FileMode
-		modTime time.Time
-	}
-	var dirs []pending
+	dirs := newDirTree()
+	defer func() {
+		if err != nil {
+			dirs.giveBack()
+		}
+	}()
 
 	tr := tar.NewReader(r)
 	for {
@@ -126,6 +129,9 @@ func Extract(ctx context.Context, r io.Reader, opts ExtractOptions) (ExtractStat
 		case tar.TypeDir:
 			archived = FileInfo{Path: clean, Kind: KindDir, Mode: hdr.FileInfo().Mode(), ModTime: hdr.ModTime}
 			stats.ArchiveDirs++
+			// Also of one that is not going to be restored: something inside it
+			// may be, and then it is created after all.
+			dirs.record(archived)
 		case tar.TypeReg:
 			archived = FileInfo{Path: clean, Kind: KindFile, Size: hdr.Size, Mode: hdr.FileInfo().Mode(), ModTime: hdr.ModTime}
 			stats.ArchiveFiles++
@@ -160,14 +166,16 @@ func Extract(ctx context.Context, r io.Reader, opts ExtractOptions) (ExtractStat
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := dirs.restore(target, clean); err != nil {
 				return stats, err
 			}
-			dirs = append(dirs, pending{target, clean, hdr.FileInfo().Mode(), hdr.ModTime})
 			stats.Dirs++
 			opts.entry(FileInfo{Path: clean, Kind: KindDir, Mode: hdr.FileInfo().Mode(), ModTime: hdr.ModTime})
 
 		case tar.TypeReg:
+			if err := dirs.ensureParent(target, clean); err != nil {
+				return stats, err
+			}
 			info, err := writeFile(target, tr, hdr, opts)
 			if err != nil {
 				return stats, err
@@ -185,51 +193,66 @@ func Extract(ctx context.Context, r io.Reader, opts ExtractOptions) (ExtractStat
 		}
 	}
 
-	// Both operations are attempted and reported separately: the restore is
-	// marked incomplete rather than passing silently, which is the whole point.
-	//
-	// There is deliberately no "the archive recorded no value" guard. It reads
-	// like one is needed and it would be dead code: a tar directory header
-	// always carries ModeDir, so Mode is never zero, and a tar mtime round-trips
-	// through a Unix timestamp, so an unset one comes back as the epoch rather
-	// than the zero Time. Both guards existed here once and neither ever fired.
-	sort.Slice(dirs, func(i, j int) bool { return len(dirs[i].path) > len(dirs[j].path) })
-	for _, d := range dirs {
-		if err := chmodDirectory(d.path, d.mode.Perm()); err != nil {
-			stats.MetadataIssues = append(stats.MetadataIssues, MetadataIssue{Path: d.archive, Operation: "permissions", Err: err})
-			opts.warn(d.archive, "directory permissions were not restored: "+err.Error())
-		}
-		if err := chtimesDirectory(d.path, d.modTime, d.modTime); err != nil {
-			stats.MetadataIssues = append(stats.MetadataIssues, MetadataIssue{Path: d.archive, Operation: "timestamps", Err: err})
-			opts.warn(d.archive, "directory timestamps were not restored: "+err.Error())
-		}
+	for _, issue := range dirs.finish() {
+		stats.MetadataIssues = append(stats.MetadataIssues, issue)
+		opts.warn(issue.Path, "directory "+issue.Operation+" were not restored: "+issue.Err.Error())
 	}
 	return stats, nil
 }
 
-func writeFile(target string, r io.Reader, hdr *tar.Header, opts ExtractOptions) (FileInfo, error) {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return FileInfo{}, err
+// replaceFile gives the name of an existing file to the one at written.
+//
+// Windows refuses that while the existing one is marked read-only. Restoring a
+// read-only file leaves exactly such a mark, and restoring over the same tree a
+// second time stopped at the first of them. The mark is taken off for the
+// moment of the move, and put back if the old file has to stay after all.
+func replaceFile(written, target string) error {
+	if info, err := os.Lstat(target); onWindows && err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o200 == 0 {
+		if os.Chmod(target, 0o600) == nil {
+			defer func() {
+				if _, err := os.Lstat(written); err == nil {
+					_ = os.Chmod(target, info.Mode().Perm())
+				}
+			}()
+		}
 	}
+	return fileuse.Retry(func() error { return os.Rename(written, target) })
+}
 
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
-	if opts.Overwrite {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	}
-	mode := hdr.FileInfo().Mode().Perm()
-	if mode == 0 {
-		mode = 0o644
-	}
+func writeFile(target string, r io.Reader, hdr *tar.Header, opts ExtractOptions) (_ FileInfo, err error) {
 	// Written with permissions that always allow the write itself; the
 	// recorded mode is applied once the content is in place, so a read-only
 	// file restores read-only without blocking its own restore.
-	f, err := os.OpenFile(target, flags, 0o600)
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		if errors.Is(err, fs.ErrExist) {
+		// Asked first, because allowing to overwrite does not help here, and
+		// because Windows does not call this one "already exists".
+		if info, statErr := os.Lstat(target); statErr == nil && info.IsDir() {
+			return FileInfo{}, fmt.Errorf("%s is a directory, and the backup holds a file of that name; move it out of the way first", target)
+		}
+	}
+	replacing := false
+	if errors.Is(err, fs.ErrExist) {
+		if !opts.Overwrite {
 			return FileInfo{}, fmt.Errorf("%s already exists; restore into an empty directory or allow overwriting", target)
 		}
+		// Not opened and truncated: from that moment until the last byte has been
+		// written there is no good copy of the file, and a damaged shard or a
+		// full disk in between leaves it that way. The new content is
+		// written beside the old one, under a name short enough for any file
+		// system, and takes its place when it is complete.
+		replacing = true
+		f, err = os.CreateTemp(filepath.Dir(target), ".bond-restore-*")
+	}
+	if err != nil {
 		return FileInfo{}, err
 	}
+	written := f.Name()
+	defer func() {
+		if err != nil {
+			os.Remove(written)
+		}
+	}()
 
 	digest := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, digest), r)
@@ -240,11 +263,20 @@ func writeFile(target string, r io.Reader, hdr *tar.Header, opts ExtractOptions)
 		return FileInfo{}, fmt.Errorf("%s: %w", hdr.Name, err)
 	}
 
-	if err := os.Chmod(target, mode); err != nil {
+	// The mode is applied as it was recorded, 0000 included. That is how some
+	// systems ship /etc/shadow, for root alone to read; taken for "none was
+	// recorded" it came back as 0644, with every password hash in it.
+	mode := hdr.FileInfo().Mode().Perm()
+	if err := os.Chmod(written, mode); err != nil {
 		return FileInfo{}, err
 	}
 	if !hdr.ModTime.IsZero() {
-		if err := os.Chtimes(target, hdr.ModTime, hdr.ModTime); err != nil {
+		if err := os.Chtimes(written, hdr.ModTime, hdr.ModTime); err != nil {
+			return FileInfo{}, err
+		}
+	}
+	if replacing {
+		if err := replaceFile(written, target); err != nil {
 			return FileInfo{}, err
 		}
 	}

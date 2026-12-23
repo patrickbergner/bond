@@ -80,6 +80,9 @@ options:
 	}
 
 	if !report.Damaged() {
+		if report.DirtyPadding {
+			return fmt.Errorf("%w; there is nothing damaged here that a repair could rebuild", container.ErrPadding)
+		}
 		if len(r.Notices()) == 0 {
 			fmt.Printf("  nothing to do – this container is not damaged\n")
 			return nil
@@ -108,7 +111,7 @@ options:
 	result, err := container.Repair(rootCtx, r, out, report, func(s, total int) { stripes.Add(int64(sb.ShardSize)) })
 	stripes.Clear()
 	if err != nil {
-		return err
+		return ifInterrupted(err, "the repaired copy was not finished, and what there was of it was removed; the damaged container is as it was")
 	}
 
 	fmt.Printf("  rebuilt       %s in %s\n",
@@ -119,6 +122,11 @@ options:
 
 	fmt.Printf("  written       %s\n", out)
 	fmt.Printf("  verified      every shard authenticates and the stream matches its digest\n")
+	if r.StaleSlots() {
+		// Somebody may be holding the key that the repair has just finished
+		// removing, and this is the last moment it opens anything.
+		fmt.Printf("  opens with    %s – the key change that was cut short is complete in this copy\n", describeRemaining(r.Slots()))
+	}
 
 	// The checksum file belonged to the damaged bytes; the repaired copy needs
 	// its own or the next --quick check will report a mismatch. One per volume,

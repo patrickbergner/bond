@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -29,6 +31,10 @@ type keyFlags struct {
 	// newBackup holds the passphrase for new backups once it has been read, so
 	// a run over several targets asks once. See backupPassphrase.
 	newBackup []byte
+
+	// asReadAt is the position, among the secrets offered to a container, of the
+	// passphrase file's bytes as they stand, or 0. See ui.PassphraseLine.
+	asReadAt int
 }
 
 func (k *keyFlags) register(fs *flag.FlagSet) {
@@ -55,6 +61,13 @@ const keyFlagHelp = `  -p, --passphrase <text>        passphrase on the command 
       --expect-writer <key>      refuse a container not signed by this writer
                                  (a bondwp1… public key, or the .pub file holding it)`
 
+// backupKeyHelp is the part of keyFlagHelp that means something to a backup,
+// which writes containers and opens none. See checkForBackup.
+const backupKeyHelp = `  -p, --passphrase <text>        passphrase on the command line (discouraged)
+      --passphrase-file <path>   read the passphrase from a file's first line
+      --passphrase-env <name>    read the passphrase from an environment variable
+      --keyfile <path>           32-byte key file, for encryptionMethod KEYFILE`
+
 // registerShorthand adds the single-letter aliases, kept separate so the long
 // forms stay the ones documented.
 func (k *keyFlags) registerShorthand(fs *flag.FlagSet) {
@@ -72,8 +85,12 @@ func (k *keyFlags) registerShorthand(fs *flag.FlagSet) {
 // decided by a dictionary.
 const minNewPassphrase = 12
 
-// checkNewPassphrase refuses a passphrase that is too short to protect anything.
+// checkNewPassphrase refuses a passphrase that is too short to protect anything,
+// or that nobody could ever type.
 func checkNewPassphrase(pass []byte) error {
+	if bytes.IndexByte(pass, 0) >= 0 {
+		return fmt.Errorf("this passphrase has NUL characters in it, which no keyboard types; it probably comes from a file in UTF-16 without a byte order mark – save the file as UTF-8")
+	}
 	if n := utf8.RuneCount(pass); n < minNewPassphrase {
 		return fmt.Errorf("a new passphrase needs at least %d characters, and this one has %d; four or five unrelated words are easy to type and hard to guess",
 			minNewPassphrase, n)
@@ -90,7 +107,7 @@ func checkNewPassphrase(pass []byte) error {
 // caller gets a copy of its own, because key specs are wiped after use.
 func (k *keyFlags) backupPassphrase() ([]byte, error) {
 	if k.newBackup == nil {
-		pass, err := k.readPassphrase("Passphrase for the new backups", !k.passphraseGiven())
+		pass, _, err := k.readPassphrase("Passphrase for the new backups", !k.passphraseGiven())
 		if err != nil {
 			return nil, err
 		}
@@ -114,39 +131,92 @@ func (k *keyFlags) passphraseGiven() bool {
 	return k.passphrase != "" || k.passphraseFile != "" || k.passphraseEnv != ""
 }
 
+// checkForBackup refuses every key on the command line that none of the targets
+// would use.
+//
+// The control file says what a new container opens with. A key given beside it
+// that it does not ask for used to be dropped without a word, and the operator
+// went away believing that the key file on their stick opens what was written.
+// So it is an error, before anything is read – as are the options that only
+// mean something to a container that is being opened.
+func (k *keyFlags) checkForBackup(targets []*config.Target) error {
+	// Of two passphrases the container gets one, and which one that is depended
+	// on the order in which readPassphrase looks.
+	var passphrases []string
+	for _, source := range []struct{ flag, value string }{
+		{"--passphrase", k.passphrase}, {"--passphrase-file", k.passphraseFile}, {"--passphrase-env", k.passphraseEnv},
+	} {
+		if source.value != "" {
+			passphrases = append(passphrases, source.flag)
+		}
+	}
+	if len(passphrases) > 1 {
+		return badUsage("%s each name a passphrase, and a container would get only one of them; give one", strings.Join(passphrases, " and "))
+	}
+
+	methods := map[string]bool{}
+	var listed []string
+	for _, t := range targets {
+		if m := t.Effective().EncryptionMethod; !methods[m] {
+			methods[m] = true
+			listed = append(listed, m)
+		}
+	}
+	uses := strings.Join(listed, ", ")
+	switch {
+	case k.passphraseGiven() && !methods[config.EncryptionPassphrase]:
+		return badUsage("a passphrase was given, and none of the targets of this run uses one (encryptionMethod: %s), so it would not open what is written; "+
+			"set encryptionMethod to %s, or leave the passphrase out", uses, config.EncryptionPassphrase)
+	case k.keyfile != "" && !methods[config.EncryptionKeyfile]:
+		return badUsage("--keyfile was given, and none of the targets of this run uses it (encryptionMethod: %s), so it would not open what is written; "+
+			"set encryptionMethod to %s, add the file to keySlots, or leave --keyfile out", uses, config.EncryptionKeyfile)
+	case k.recoveryGiven():
+		return badUsage("a recovery key opens a container and has no place in a backup, or on the machine that makes it; what a backup needs is its public key, in keySlots")
+	case k.expectWriter != "":
+		return badUsage("--expect-writer checks who wrote a container; to have this run sign what it writes, set signingKey in the control file")
+	case k.allowUnencrypted && !methods[config.EncryptionNone]:
+		return badUsage("--allow-unencrypted was given, and none of the targets of this run is unencrypted (encryptionMethod: %s)", uses)
+	case k.allowExpensiveKDF:
+		return badUsage("--allow-expensive-kdf is for opening a container; a backup always uses the default Argon2 settings")
+	}
+	return nil
+}
+
 // readPassphrase resolves a passphrase from whichever source was named, or
-// asks for one.
-func (k *keyFlags) readPassphrase(prompt string, confirm bool) ([]byte, error) {
+// asks for one. asRead is set only as described at ui.PassphraseLine.
+func (k *keyFlags) readPassphrase(prompt string, confirm bool) (pass, asRead []byte, err error) {
 	switch {
 	case k.passphrase != "":
 		// Supported because automation needs it, warned about because a
 		// command line is visible to every other process on the machine and
 		// is written to shell history and CI logs.
 		fmt.Fprintln(os.Stderr, "warning: a passphrase on the command line is visible to other processes and is recorded in shell history; --passphrase-file is safer")
-		return []byte(k.passphrase), nil
+		return []byte(k.passphrase), nil, nil
 
 	case k.passphraseFile != "":
 		data, err := os.ReadFile(k.passphraseFile)
 		if err != nil {
-			return nil, fmt.Errorf("reading the passphrase file: %w", err)
+			return nil, nil, fmt.Errorf("reading the passphrase file: %w", err)
 		}
 		defer crypto.Wipe(data)
-		line, _, _ := strings.Cut(string(data), "\n")
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			return nil, fmt.Errorf("%s is empty", k.passphraseFile)
+		pass, asRead, err := ui.PassphraseLine(bytes.NewReader(data))
+		if err != nil && err != io.EOF {
+			return nil, nil, err
 		}
-		return []byte(line), nil
+		if len(pass) == 0 {
+			return nil, nil, fmt.Errorf("%s is empty", k.passphraseFile)
+		}
+		return pass, asRead, nil
 
 	case k.passphraseEnv != "":
 		value, ok := os.LookupEnv(k.passphraseEnv)
 		if !ok {
-			return nil, fmt.Errorf("the environment variable %s is not set", k.passphraseEnv)
+			return nil, nil, fmt.Errorf("the environment variable %s is not set", k.passphraseEnv)
 		}
 		if value == "" {
-			return nil, fmt.Errorf("the environment variable %s is empty", k.passphraseEnv)
+			return nil, nil, fmt.Errorf("the environment variable %s is empty", k.passphraseEnv)
 		}
-		return []byte(value), nil
+		return []byte(value), nil, nil
 
 	default:
 		return ui.ReadPassphrase(prompt, confirm)
@@ -214,7 +284,8 @@ func findRecoveryKey(text string) (string, error) {
 
 // unlockersFor offers exactly the kinds of secret this container can use, so
 // an operator is never asked for a passphrase by a container that has no
-// passphrase slot.
+// passphrase slot. slots are all that either key-slot table lists, not those of
+// one: see container.Reader.AllSlots.
 func (k *keyFlags) unlockersFor(slots []*crypto.Slot) ([]crypto.Unlocker, error) {
 	kinds := map[crypto.SlotType]bool{}
 	for _, s := range slots {
@@ -270,11 +341,15 @@ func (k *keyFlags) unlockersFor(slots []*crypto.Slot) ([]crypto.Unlocker, error)
 		return nil, wrongKind("a passphrase", slots)
 	}
 	if kinds[crypto.SlotPassphrase] && (k.passphraseGiven() || len(out) == 0) {
-		pass, err := k.readPassphrase("Passphrase", false)
+		pass, asRead, err := k.readPassphrase("Passphrase", false)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, crypto.Passphrase(pass))
+		if asRead != nil {
+			k.asReadAt = len(out)
+			out = append(out, crypto.Passphrase(asRead))
+		}
 	}
 
 	if len(out) == 0 {

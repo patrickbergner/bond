@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 )
 
 func tool(t *testing.T) *Tool {
@@ -17,6 +21,23 @@ func tool(t *testing.T) *Tool {
 	}
 	t.Cleanup(func() { tl.Close() })
 	return tl
+}
+
+// Without a place of its own the helper goes where temporary files go, and never
+// into whatever directory the backup happened to be started from.
+func TestHelperGoesToTheTemporaryDirectory(t *testing.T) {
+	tl, err := Extract("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tl.Close()
+	got, err := os.Stat(filepath.Dir(filepath.Dir(tl.Path())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want, err := os.Stat(os.TempDir()); err != nil || !os.SameFile(got, want) {
+		t.Errorf("the helper is at %s, want it below %s", tl.Path(), os.TempDir())
+	}
 }
 
 func TestVersion(t *testing.T) {
@@ -230,5 +251,73 @@ func TestXZWriterStreamsWithoutBuffering(t *testing.T) {
 	}
 	if want := int64(chunks) * int64(len(chunk)); n != want {
 		t.Errorf("round trip produced %d bytes, want %d", n, want)
+	}
+}
+
+// fullDisk takes so many bytes and no more.
+type fullDisk struct{ left int }
+
+var errDiskFull = errors.New("write backup.bond.partial: there is not enough space on the disk")
+
+func (d *fullDisk) Write(p []byte) (int, error) {
+	if len(p) > d.left {
+		return 0, errDiskFull
+	}
+	d.left -= len(p)
+	return len(p), nil
+}
+
+// 7-Zip stands between the backup and the disk, and between the container and
+// the restore. What goes wrong at the far end reaches it as a pipe that broke,
+// and that is what the operator used to be told.
+func TestTheRealCauseComesThroughThePipe(t *testing.T) {
+	tl := tool(t)
+	ctx := context.Background()
+	noise := make([]byte, 8<<20)
+	rand.Read(noise)
+
+	w, err := tl.XZWriter(ctx, &fullDisk{left: 1 << 20}, Options{Level: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.Write(noise)
+	if closeErr := w.Close(); err == nil {
+		err = closeErr
+	}
+	if !errors.Is(err, errDiskFull) {
+		t.Errorf("compressing onto a full disk: %v", err)
+	}
+
+	var compressed bytes.Buffer
+	w, err = tl.XZWriter(ctx, &compressed, Options{Level: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(noise); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	damaged := errors.New("shard 3 fails authentication")
+	r, err := tl.XZReader(ctx, io.MultiReader(bytes.NewReader(compressed.Bytes()[:compressed.Len()/2]), iotest.ErrReader(damaged)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, r); !errors.Is(err, damaged) {
+		t.Errorf("decompressing a damaged container: reading gave %v", err)
+	}
+	if err := r.Close(); !errors.Is(err, damaged) {
+		t.Errorf("decompressing a damaged container: closing gave %v", err)
+	}
+
+	// With nothing wrong at either end, what 7-Zip says is the cause.
+	r, err = tl.XZReader(ctx, bytes.NewReader(compressed.Bytes()[:compressed.Len()/2]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := io.Copy(io.Discard, r); err == nil || !strings.Contains(err.Error(), "7-Zip failed while decompressing") {
+		t.Errorf("decompressing half a stream: %v", err)
 	}
 }

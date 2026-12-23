@@ -84,6 +84,25 @@ assert_paths "$RESTORED" 'project/notes.txt
 project/docs/readme.md
 project/docs/img/logo.png'
 
+step "a filter finds a name however its accented letters are put together"
+# A file that was ever on a Mac tends to have its umlaut as a letter and a mark
+# after it. It looks the same in every listing, and is other bytes than what a
+# keyboard puts into a control file.
+spelled="$CASE_TMP/spelled"
+decomposed="$(printf 'Bu\314\210cher')"
+composed="$(printf 'B\303\274cher')"
+mkdir -p "$spelled/$decomposed"
+echo 'left out' >"$spelled/$decomposed/a.txt"
+echo 'kept' >"$spelled/b.txt"
+config_new "$CASE_TMP/output-spelled" "$work"
+config_setting '"encryptionMethod": "NONE"'
+config_setting '"compressionLevel": 0'
+config_target spelled "$spelled" "\"excludedPaths\": [ $(json_string "$composed") ]"
+config_write "$cfg"
+bond_ok backup --config "$cfg"
+bond_ok restore --allow-unencrypted "$(container_in "$CASE_TMP/output-spelled")" --to "$CASE_TMP/restored-spelled"
+assert_paths "$CASE_TMP/restored-spelled" 'spelled/b.txt'
+
 step "a target marked skip stays out of a plain run, and is still there when named"
 plain="$CASE_TMP/output-plain"
 config_new "$plain" "$work"

@@ -157,8 +157,8 @@ func FuzzParseSlotTable(f *testing.F) {
 		if err != nil {
 			return
 		}
-		if len(parsed.Slots) > maxSlots {
-			t.Fatalf("parsed %d slots, the format allows %d", len(parsed.Slots), maxSlots)
+		if len(parsed.Slots) > MaxSlots {
+			t.Fatalf("parsed %d slots, the format allows %d", len(parsed.Slots), MaxSlots)
 		}
 		for i, s := range parsed.Slots {
 			switch {
@@ -168,7 +168,7 @@ func FuzzParseSlotTable(f *testing.F) {
 				t.Fatalf("slot %d has a %d-byte nonce", i, len(s.Nonce))
 			case len(s.Salt) != 16:
 				t.Fatalf("slot %d has a %d-byte salt", i, len(s.Salt))
-			case len(s.Label) > maxLabelLen:
+			case len(s.Label) > MaxLabelLen:
 				t.Fatalf("slot %d has a %d-byte label", i, len(s.Label))
 			}
 		}

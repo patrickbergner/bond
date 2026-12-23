@@ -10,12 +10,15 @@ import (
 	"runtime"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/patrickbergner/bond/internal/config"
 )
 
 // Filter decides what a single source contributes. Every rule matches the
 // source-relative path with '/' separators and no leading slash; the source
-// root itself is the empty string.
+// root itself is the empty string. Both sides are compared in Unicode
+// normalization form C, see key.
 //
 // Precedence: an exclusion always wins. If any include list is non-empty the
 // default flips to deny, so includes and excludes can be combined to mean
@@ -110,10 +113,14 @@ func (f *Filter) literalRules(kind string, list []string) []rule {
 // prefixRules keeps the operator's text verbatim apart from separators and
 // case: a prefix is a string comparison, so "widget/conf" deliberately also
 // covers "widget/config". Cleaning it would silently change that meaning.
+//
+// What it starts with is another matter. No path here begins with a separator,
+// so a prefix that does can match nothing, and it says so nowhere: "\secret"
+// went into the control file as an exclusion and excluded nothing.
 func (f *Filter) prefixRules(kind string, list []string) []rule {
 	out := make([]rule, 0, len(list))
 	for i, text := range list {
-		p := strings.TrimPrefix(toSlash(text), "./")
+		p := strings.TrimLeft(strings.TrimPrefix(toSlash(text), "./"), "/")
 		if p == "" {
 			continue
 		}
@@ -136,7 +143,7 @@ func (f *Filter) nameRules(kind string, list []string) []rule {
 func (f *Filter) patternRules(kind string, list []string) ([]rule, error) {
 	out := make([]rule, 0, len(list))
 	for i, text := range list {
-		expr := text
+		expr := norm.NFC.String(text) // like the paths it will be matched against
 		if f.fold {
 			expr = "(?i)" + expr
 		}
@@ -151,7 +158,16 @@ func (f *Filter) patternRules(kind string, list []string) ([]rule, error) {
 
 func toSlash(p string) string { return strings.ReplaceAll(p, `\`, "/") }
 
+// key brings a rule, or the path it is held against, to the form in which the two
+// are compared.
+//
+// An umlaut can be one character or a letter with a mark after it. The two look
+// the same everywhere and are different bytes, and which one a file name has
+// depends on where the file came from: anything that was once on a Mac tends to
+// have the second, and what is typed into a control file is the first. Without
+// this an exclusion of "Bücher" passed by the very directory it names.
 func (f *Filter) key(s string) string {
+	s = norm.NFC.String(s)
 	if f.fold {
 		return strings.ToLower(s)
 	}

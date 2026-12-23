@@ -58,6 +58,30 @@ step "both passphrases now open it"
 bond_ok list "$container" --passphrase-env BOND_TEST_PASS
 BOND_NEW_PASS="$NEW_PASS" bond_ok list "$container" --passphrase-env BOND_NEW_PASS
 
+step "rotating replaces the passphrase that was used, and leaves the other person's alone"
+# Two people, a passphrase each. The one that is rotated here is the second in
+# the table, which is where "the first passphrase slot" is somebody else's.
+shared="$CASE_TMP/two-people.bond"
+cp "$container" "$shared"
+cp "$container.sha384" "$shared.sha384"
+BOND_NEW_PASS="$NEW_PASS" bond_with_stdin "calm no longer, and rotated" keys rotate-passphrase "$shared" \
+    --passphrase-env BOND_NEW_PASS
+[ "$BOND_STATUS" -eq 0 ] || fail "rotating the second passphrase exited $BOND_STATUS"
+expect_out "the calm one"
+bond_ok list "$shared" --passphrase-env BOND_TEST_PASS
+BOND_NEW_PASS="$NEW_PASS" bond_fail list "$shared" --passphrase-env BOND_NEW_PASS
+BOND_CALM="calm no longer, and rotated" bond_ok list "$shared" --passphrase-env BOND_CALM
+
+step "a damaged entry in one copy of the key slots does not turn the right key away"
+# The byte that says what kind of key a slot takes. The other copy has it right,
+# and the tool has to ask that one too before it decides which keys to accept.
+poke "$shared" $(( DAMAGE_SLOT_TABLE_A + 64 + 6 )) 1
+bond_ok list "$shared" --passphrase-env BOND_TEST_PASS
+bond_fail verify "$shared" --passphrase-env BOND_TEST_PASS
+expect_out "key-slot table"
+bond_ok repair "$shared" --passphrase-env BOND_TEST_PASS
+bond_ok verify "$CASE_TMP/two-people.repaired.bond" --passphrase-env BOND_TEST_PASS
+
 step "a key file can be added to a passphrase-locked container, and opens it on its own"
 bond_ok keygen --keyfile "$keys/usb.key"
 bond_ok keys add "$container" --new-keyfile "$keys/usb.key" --label "the usb stick" \
@@ -127,6 +151,21 @@ BOND_ROTATED="$NEW_PASS-rotated" bond_ok list "$container" --passphrase-env BOND
 # that takes `bond rekey`, further down.
 step "the checksum file follows a key change, so the quick check still passes"
 bond_ok verify "$container" --quick
+
+step "a key change on a damaged container does not make its checksum file right"
+# The checksum file is the only check that needs no key. Computed again from a
+# damaged file it would pass that file from then on.
+rotten="$CASE_TMP/rotten.bond"
+cp "$container" "$rotten"
+( cd "$CASE_TMP" && sed "s/$(basename "$container")/rotten.bond/" "$container.sha384" >rotten.bond.sha384 )
+bond_ok verify "$rotten" --quick
+poke_payload "$rotten" 5000 16
+bond_fail verify "$rotten" --quick
+bond_ok keygen --keyfile "$keys/late.key"
+BOND_ROTATED="$NEW_PASS-rotated" bond_fail keys add "$rotten" --new-keyfile "$keys/late.key" --passphrase-env BOND_ROTATED
+expect_err "the key slots were changed, but"
+bond_fail verify "$rotten" --quick
+expect_err "does not match"
 
 step "the rotated-away passphrase is refused at once"
 bond_fail list "$container" --passphrase-env BOND_TEST_PASS

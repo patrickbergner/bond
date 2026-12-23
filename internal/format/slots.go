@@ -24,8 +24,12 @@ import (
 
 const (
 	slotTableHeaderSize = 64
-	maxSlots            = 32
-	maxLabelLen         = 64
+
+	// MaxSlots and MaxLabelLen are what a table and a record hold. They are
+	// exported because a table is written last: whoever takes slots or labels
+	// from an operator has to refuse one too many before the work, not after it.
+	MaxSlots    = 32
+	MaxLabelLen = 64 // bytes of UTF-8, not characters
 
 	offSlotMagic      = 0
 	offSlotVersion    = 4
@@ -59,8 +63,8 @@ type SlotTable struct {
 // Marshal renders the table into exactly SlotTableSize bytes. The MAC is left
 // zero unless headerKey is given.
 func (t *SlotTable) Marshal(headerKey []byte) ([]byte, error) {
-	if len(t.Slots) > maxSlots {
-		return nil, fmt.Errorf("%d key slots; a container holds at most %d", len(t.Slots), maxSlots)
+	if len(t.Slots) > MaxSlots {
+		return nil, fmt.Errorf("%d key slots; a container holds at most %d", len(t.Slots), MaxSlots)
 	}
 
 	var records bytes.Buffer
@@ -107,8 +111,8 @@ func ParseSlotTable(b []byte) (*SlotTable, error) {
 
 	count := int(binary.LittleEndian.Uint16(b[offSlotCount:]))
 	used := int(binary.LittleEndian.Uint32(b[offSlotUsedBytes:]))
-	if count > maxSlots {
-		return nil, fmt.Errorf("key-slot table claims %d slots, the format allows %d", count, maxSlots)
+	if count > MaxSlots {
+		return nil, fmt.Errorf("key-slot table claims %d slots, the format allows %d", count, MaxSlots)
 	}
 	if used < 0 || used > SlotTableSize-slotTableHeaderSize {
 		return nil, fmt.Errorf("key-slot table claims %d bytes of records", used)
@@ -153,6 +157,13 @@ func (t *SlotTable) Verify(headerKey []byte) error {
 	return nil
 }
 
+// IdenticalTo reports whether two tables came from the same bytes. A finished key
+// change leaves the two copies identical, so a difference between them is damage
+// or a change that never finished – and noticing that needs no key.
+func (t *SlotTable) IdenticalTo(other *SlotTable) bool {
+	return bytes.Equal(t.raw, other.raw)
+}
+
 // Slot record layout.
 const (
 	offRecSize     = 0
@@ -179,8 +190,8 @@ func marshalSlot(s *crypto.Slot) ([]byte, error) {
 		return nil, fmt.Errorf("slot salt is %d bytes, want 16", len(s.Salt))
 	case len(s.Commitment) != crypto.CommitmentLen:
 		return nil, fmt.Errorf("slot key commitment is %d bytes, want %d", len(s.Commitment), crypto.CommitmentLen)
-	case len(s.Label) > maxLabelLen:
-		return nil, fmt.Errorf("slot label is %d bytes, the format allows %d", len(s.Label), maxLabelLen)
+	case len(s.Label) > MaxLabelLen:
+		return nil, fmt.Errorf("slot label is %d bytes, the format allows %d", len(s.Label), MaxLabelLen)
 	}
 
 	size := offRecWrapped + len(s.Wrapped) + 2 + len(s.Label) + 4 + len(s.Encapsulation)

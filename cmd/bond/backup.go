@@ -1,9 +1,11 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -57,8 +59,10 @@ options:
   -v, --verbose         list every file as it is stored, and every filter decision on a dry run
       --work-dir <dir>  override the control file's workPath
       --ignore-errors   carry on past paths that cannot be read (the run still fails)
+
+keys, for the targets whose encryptionMethod asks for one:
 %s
-`, keyFlagHelp)
+`, backupKeyHelp)
 	}
 	operands, err := parseFlags(fs, args)
 	if err != nil {
@@ -78,6 +82,9 @@ options:
 	}
 	selected, err := cfg.Selected(targets)
 	if err != nil {
+		return err
+	}
+	if err := keys.checkForBackup(selected); err != nil {
 		return err
 	}
 	if err := checkDefaultPaths(selected, config.BaseVars(path), workDir); err != nil {
@@ -110,9 +117,22 @@ func createBackups(cfg *config.Config, targets []*config.Target, configPath, wor
 		totalSize  int64
 		totalBytes int64
 		failures   int
+		published  int
 	)
+	// One interrupt ends the run, not just the target it arrived in, and what was
+	// finished before it is no less finished.
+	finished := func() string {
+		if published == 0 {
+			return "no container was published"
+		}
+		return fmt.Sprintf("%s written before that, listed above, %s complete",
+			ui.Items(published, "container", "containers"), ui.Plural(published, "is", "are"))
+	}
 
 	for _, target := range targets {
+		if ctx.Err() != nil {
+			return &interruptedError{left: finished() + "; the targets after that were not started"}
+		}
 		settings := target.Effective()
 		vars := base.ForTarget(target.ID, now)
 
@@ -130,15 +150,15 @@ func createBackups(cfg *config.Config, targets []*config.Target, configPath, wor
 			fmt.Printf("  ! %v\n", err)
 			continue
 		}
+		if err := checkSelfInclusion(target, settings, outPath, work, workDir); err != nil {
+			failures++
+			printProblem(err)
+			continue
+		}
 		if err := os.MkdirAll(work, 0o700); err != nil {
 			failures++
 			fmt.Printf("  ! %v\n", err)
 			continue
-		}
-
-		// One interrupt ends the run, not just the target it arrived in.
-		if ctx.Err() != nil {
-			return ctx.Err()
 		}
 
 		// A key that cannot be had fails this target like anything else about
@@ -191,11 +211,13 @@ func createBackups(cfg *config.Config, targets []*config.Target, configPath, wor
 				progress.Clear()
 				fmt.Printf("  warning       %s: %s\n", path, msg)
 			},
-			// A path that cannot be read stops the backup. Writing a container
-			// that quietly lacks a whole source, under a name that looks like
-			// every other backup, is the failure mode that only shows up years
-			// later during a restore. --ignore-errors is how an operator
-			// decides otherwise, and even then the run reports failure.
+			// A path that cannot be read stops the backup, whether it could not be
+			// opened, was gone by the time it was its turn, or opened and gave an
+			// error for its contents. Writing a container that quietly lacks a
+			// whole source, under a name that looks like every other backup, is
+			// the failure mode that only shows up years later during a restore.
+			// --ignore-errors is how an operator decides otherwise, and even then
+			// the run reports failure.
 			OnProblem: func(path string, err error) error {
 				progress.Clear()
 				unreadable++
@@ -209,11 +231,16 @@ func createBackups(cfg *config.Config, targets []*config.Target, configPath, wor
 		wipeKeySpecs(specs.slots)
 		signer.Wipe()
 		progress.Clear()
+		var cut *interruptedError
+		if errors.As(ifInterrupted(err, finished()+"; the working files of the one in progress were removed"), &cut) {
+			return cut
+		}
 		if err != nil {
 			failures++
-			fmt.Printf("  failed        %v\n", err)
+			fmt.Printf("  failed        %s\n", strings.ReplaceAll(err.Error(), "\n", "\n                "))
 			continue
 		}
+		published++
 
 		fmt.Printf("  contents      %s, %s, %s\n",
 			ui.Items(result.Stats.Files, "file", "files"),
@@ -246,7 +273,7 @@ func createBackups(cfg *config.Config, targets []*config.Target, configPath, wor
 			// The container was still written, but it is incomplete and the
 			// operator has to know that before they rely on it.
 			failures++
-			fmt.Printf("  incomplete    %s could not be read and are missing from this backup\n",
+			fmt.Printf("  incomplete    %s could not be read to the end, as listed above; what could not be read is missing from this backup\n",
 				ui.Items(unreadable, "path", "paths"))
 		}
 
@@ -347,6 +374,22 @@ func dryRunBackup(cfg *config.Config, targets []*config.Target, configPath, work
 		}
 		describeSettings(settings)
 
+		// Where the run would write, and whether that is inside what it would
+		// read – before the tree is walked, because a real run stops there too.
+		vars := base.ForTarget(target.ID, now)
+		out, err := containerPath(settings, vars, "")
+		if err != nil {
+			problems++
+			fmt.Printf("  ! %v\n", err)
+		} else if work, err := workPath(settings, vars, workDir); err != nil {
+			problems++
+			fmt.Printf("  ! %v\n", err)
+		} else if err := checkSelfInclusion(target, settings, out, work, workDir); err != nil {
+			problems++
+			printProblem(err)
+			continue
+		}
+
 		fmt.Printf("  sources\n")
 		for i, spec := range specs {
 			prefix := spec.Prefix
@@ -402,12 +445,7 @@ func dryRunBackup(cfg *config.Config, targets []*config.Target, configPath, work
 				ui.Items(stats.ExcludedDirs, "directory", "directories"))
 		}
 
-		vars := base.ForTarget(target.ID, now)
-		out, err := containerPath(settings, vars, "")
-		if err != nil {
-			problems++
-			fmt.Printf("  ! %v\n", err)
-		} else {
+		if out != "" {
 			fmt.Printf("  output        %s\n", out)
 		}
 
@@ -449,6 +487,49 @@ func workPath(settings config.Resolved, vars config.Vars, override string) (stri
 		return "", fmt.Errorf("workPath: %w", err)
 	}
 	return dir, nil
+}
+
+// printProblem marks every line of an error that may have several.
+func printProblem(err error) {
+	fmt.Printf("  ! %s\n", strings.ReplaceAll(err.Error(), "\n", "\n  ! "))
+}
+
+// checkSelfInclusion refuses a target that would back up its own output or work
+// directory. backup.Create refuses it as well; here it is said before a key is
+// asked for, and with what stays the same from one run to the next, which only
+// the control file shows.
+func checkSelfInclusion(target *config.Target, settings config.Resolved, outPath, work, workDir string) error {
+	specs, _, err := source.Prepare(target)
+	if err != nil {
+		return err
+	}
+	dirs := []source.WriteDir{
+		{What: "output", Path: filepath.Dir(outPath), Fixed: fixedPart(settings.OutputPath, filepath.Dir(outPath))},
+		{What: "work", Path: work},
+	}
+	if workDir == "" {
+		dirs[1].Fixed = fixedPart(settings.WorkPath, work)
+	}
+	return source.CheckWriteDirs(specs, dirs)
+}
+
+// perRun are the placeholders that make a path another one every time.
+var perRun = regexp.MustCompile(`\{\{\s*(` + config.VarDate + `|` + config.VarTimestamp + `)\s*\}\}`)
+
+// fixedPart is the directory above everything in a path that such a placeholder
+// changes, or "" if there is none in it. They stand for single names, so
+// counting separators from the end of the template finds the place in the
+// expanded path.
+func fixedPart(template, expanded string) string {
+	at := perRun.FindStringIndex(template)
+	if at == nil {
+		return ""
+	}
+	below := strings.Count(strings.TrimRight(strings.ReplaceAll(template[at[0]:], `\`, "/"), "/"), "/")
+	for range below + 1 {
+		expanded = filepath.Dir(expanded)
+	}
+	return expanded
 }
 
 // checkDefaultPaths refuses a run that would put containers or work files at

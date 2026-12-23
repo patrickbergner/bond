@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,11 +34,11 @@ is whole in a container that has lost one of its two copies of a header, a
 key-slot table or the manifest: "bond repair" puts the copy back.
 
 options:
-      --quick   check only the checksum file next to the container.
-                Needs no key, so it is the check to run right after an upload
-                or a download. With --expect-writer it checks the writer's
-                signature and every volume's signed payload digest instead,
-                which a substituted container cannot pass.
+      --quick   check only the checksum file next to the container, and that
+                no volume is missing. Needs no key, so it is the check to run
+                right after an upload or a download. With --expect-writer it
+                checks the writer's signature and every volume's signed payload
+                digest instead, which a substituted container cannot pass.
 %s
 `, keyFlagHelp)
 	}
@@ -101,8 +102,12 @@ options:
 		}
 	}
 	if !report.StreamMatches {
-		return fmt.Errorf("every shard authenticates, but the compressed stream hashes to %s and the manifest says %s",
+		return fmt.Errorf("every shard authenticates, but the compressed stream hashes to %s and the manifest says %s; "+
+			"someone holding a key to this container changed its contents, or it went wrong while it was being written – restore from another copy",
 			short(report.StreamSHA256), short(r.Manifest().StreamSHA256))
+	}
+	if report.DirtyPadding {
+		return fmt.Errorf("%w; a restore writes every file and then reports the same", container.ErrPadding)
 	}
 
 	fmt.Printf("  checked     %s in %s\n", ui.Bytes(int64(sb.PayloadBytes())), time.Since(started).Round(time.Millisecond))
@@ -114,18 +119,29 @@ options:
 	if len(r.Notices()) > 0 {
 		fmt.Printf("  payload     every shard authenticates and the stream matches its digest\n")
 		fmt.Printf("  repairable  yes – run: bond repair %s\n", path)
+		// Not damage, and so not the same sentence: what is wrong with this one
+		// is not that too little opens it.
+		if r.StaleSlots() && len(r.Notices()) == 1 {
+			return fmt.Errorf("the payload is intact, but a key change on this container was never finished, so a key it removed may still open it")
+		}
 		return fmt.Errorf("the payload is intact, but the container has lost a copy of its metadata and is one more fault from being unreadable")
 	}
 	fmt.Printf("  OK          every shard authenticates and the stream matches its digest\n")
 	return nil
 }
 
-// quickVerify checks every volume of a container against its checksum file.
+// quickVerify checks every volume of a container against its checksum file, and
+// that all of them are there.
 //
 // The set is found by name rather than by reading any header, so this still
 // works on a container too damaged to open – which is the case it exists for.
 // A split set is checked file by file because that is how it is stored and
 // uploaded: one digest over the whole thing would name no volume when it failed.
+//
+// Names say nothing about volumes that are missing from the end of a set, and an
+// upload that was cut short is exactly the damage this check is run for. So once
+// every file is what it was when its checksum was taken, the headers are asked
+// how many there should be.
 func quickVerify(path string) error {
 	volumes, err := volumeFiles(path)
 	if err != nil {
@@ -143,6 +159,14 @@ func quickVerify(path string) error {
 			name = "the container"
 		}
 		fmt.Printf("  %-24s %s matches its %s checksum file\n", name, ui.Bytes(fileSize(p)), algorithm)
+	}
+	var otherFormat *format.VersionError
+	if err := container.CheckComplete(volumes); errors.As(err, &otherFormat) {
+		// Another version of BOND wrote it. Nothing is wrong with it, and
+		// whether anything is missing is not something this one can tell.
+		fmt.Fprintf(os.Stderr, "note: %v, so whether every volume is here was not checked\n", otherFormat)
+	} else if err != nil {
+		return err
 	}
 	return nil
 }
@@ -175,8 +199,10 @@ func signedQuickVerify(path, expect string) error {
 	fmt.Printf("  payload     %s in %s matches what the writer signed\n", ui.Bytes(total), ui.Items(len(rep.Paths), "file", "files"))
 	if len(rep.Notices) > 0 {
 		fmt.Printf("  repairable  yes – run: bond repair %s\n", path)
-		return fmt.Errorf("the container is what its writer signed, but has lost a copy of its metadata")
+		return fmt.Errorf("the contents are what the writer signed, but what is around them needs a repair, as listed above")
 	}
+	// The one thing no signature covers, so it is not left to be assumed.
+	fmt.Printf("  key slots   both copies readable and the same; they change with every key change, so the writer does not sign them\n")
 	fmt.Printf("  OK          signed by the expected writer and unchanged since\n")
 	return nil
 }
@@ -249,6 +275,9 @@ options:
 			fmt.Printf("    %-15s%s\n", s.Type, label)
 		}
 	}
+	if _, differ := r.SpareSlots(); differ {
+		fmt.Printf("                    the second copy of this list is a different one – see: bond keys list\n")
+	}
 	// The slots decide this, not the header flag. A NONE container whose
 	// plaintext slot was later removed still carries the flag – the header is
 	// never rewritten by a key change – and saying "the key is stored in this
@@ -269,7 +298,7 @@ options:
 		fmt.Printf("                    The header does not carry the unencrypted flag. Believe the slot.\n")
 	}
 
-	secrets, err := keys.unlockersFor(r.Slots())
+	secrets, err := keys.unlockersFor(r.AllSlots())
 	if err != nil {
 		fmt.Printf("\nwith a key\n  not shown: %v\n", err)
 		return nil
@@ -285,6 +314,7 @@ options:
 	if err := r.UnlockWithOptions(opts, secrets...); err != nil {
 		return err
 	}
+	keys.reportEncoding(r)
 	if r.WriterChecked() {
 		fmt.Printf("  writer            %s – the signature verifies\n", shortID(r.Signer()))
 	}

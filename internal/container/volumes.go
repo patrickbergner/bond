@@ -128,6 +128,101 @@ func VolumeFiles(path string) ([]string, error) {
 	return paths, nil
 }
 
+// CheckComplete holds the files of a container, found by name, against what
+// their own headers say: how many files there are, and which one each of them
+// is.
+//
+// VolumeFiles can only report what is there. A volume missing from the middle
+// leaves a gap in the numbers; one missing from the end leaves nothing, so an
+// upload that stopped early looks exactly like a shorter set that is complete.
+// Only the headers know how many there should be.
+//
+// It needs no key, and so authenticates nothing: it is for a caller that has
+// already matched every file against its checksum. Two header copies that then
+// turn out not to be the same mean that the damage was there before the checksum
+// was taken, and that is reported rather than explained away. The one exception
+// is a *format.VersionError, returned when all of the headers belong to a format
+// this build does not read: nothing is known to be wrong, and nothing is known
+// about the set either.
+func CheckComplete(paths []string) error {
+	if len(paths) == 0 {
+		return errors.New("no container file was named")
+	}
+	var headers []*format.Superblock // of each file, in the order of paths
+	var other *format.VersionError
+	for _, path := range paths {
+		scan, err := scanFile(path)
+		switch {
+		case errors.As(err, &other):
+			continue
+		case err != nil:
+			return fmt.Errorf("%s: %w", filepath.Base(path), err)
+		case !scan.twin:
+			return fmt.Errorf("one of the two header copies in %s is damaged, and already was when its checksum was taken; run a full \"bond verify\"",
+				filepath.Base(path))
+		}
+		headers = append(headers, scan.copies[0].sb)
+	}
+	if len(headers) == 0 {
+		return other
+	}
+	if other != nil {
+		// Not wrapped: to a caller a VersionError means "nothing known to be
+		// wrong", and this set is.
+		return fmt.Errorf("the files of this set are not all of one format: %v", other)
+	}
+
+	first := headers[0]
+	for i, sb := range headers {
+		if !bytes.Equal(sb.ContainerUUID, first.ContainerUUID) {
+			return fmt.Errorf("%s and %s belong to different containers", filepath.Base(paths[0]), filepath.Base(paths[i]))
+		}
+	}
+
+	declared := uint64(first.VolumeCount)
+	switch found := uint64(len(paths)); {
+	case declared > found:
+		// Named one by one, because a list of what to fetch again is what the
+		// reader of this message needs – but not a thousand of them.
+		const show = 8
+		base := VolumeBase(paths[0])
+		var missing []string
+		for i := found; i < declared && len(missing) < show; i++ {
+			missing = append(missing, filepath.Base(base)+VolumeSuffix(int(i)))
+		}
+		more := ""
+		if rest := declared - found - uint64(len(missing)); rest > 0 {
+			more = fmt.Sprintf(" and %d more", rest)
+		}
+		return fmt.Errorf("this container is in %d files and only %d are here; missing: %s%s",
+			declared, found, strings.Join(missing, ", "), more)
+	case declared < found:
+		return fmt.Errorf("this container is in %d files, and %d were found under its name; the ones past %s do not belong to it",
+			declared, found, filepath.Base(paths[declared-1]))
+	}
+	for i, sb := range headers {
+		if int(sb.VolumeIndex) != i {
+			return fmt.Errorf("%s is volume %d of this container, not volume %d; the files have been renamed",
+				filepath.Base(paths[i]), sb.VolumeIndex+1, i+1)
+		}
+	}
+	return nil
+}
+
+// scanFile reads the header copies of one file.
+func scanFile(path string) (headerScan, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return headerScan{}, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return headerScan{}, err
+	}
+	return readSuperblocks(f, info.Size())
+}
+
 // headerPos is which of a volume's two header positions a copy came from.
 type headerPos int
 
@@ -257,6 +352,11 @@ func (v *volume) authenticate(keys *crypto.Keys) error {
 type volumeSet struct {
 	vols []*volume
 	open []*volume // the volumes holding a descriptor, oldest first
+
+	// shortfall is why a larger set, which one copy of the header described,
+	// could not be opened. It is nil in the ordinary case, and it is the answer
+	// to give if that copy turns out to be the authentic one.
+	shortfall error
 }
 
 // add puts a volume, already open, into the set.
@@ -340,32 +440,43 @@ func openVolumes(path string) (*volumeSet, *format.Superblock, string, error) {
 	// volume count decides whether one file or twenty are opened, and a flipped
 	// bit in it would otherwise send the reader hunting for volumes that were
 	// never written – with the right answer sitting in the mirror all along.
-	var firstErr error
+	//
+	// A copy that says "several files" goes first, whichever of the two it is.
+	// The other files have headers of their own that bear it out or contradict
+	// it, and "one file" is borne out by nothing: a single flipped bit makes a 1
+	// of a 3, and a reader that took the leading copy at its word opened the
+	// first volume of a set as though it were all of it.
+	var shortfall error
 	for i := range scan.copies {
 		if scan.copies[i].sb.VolumeCount <= 1 {
-			// No contiguity check here on purpose: with one file there is
-			// nothing to line up, and refusing on a number nobody has
-			// authenticated yet would throw away a container whose other header
-			// copy is perfectly good. verifyAll checks it once the key has
-			// settled which copy is real.
-			v := &volume{path: path, f: f, size: info.Size(), scan: scan}
-			v.use(i)
-			set := &volumeSet{}
-			set.add(v)
-			return set, v.sb, v.source(), nil
+			continue
 		}
 		set, err := openSet(path, scan.copies[i].sb)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+			if shortfall == nil {
+				shortfall = err
 			}
 			continue
 		}
 		f.Close()
 		return set, set.First().sb, set.First().source(), nil
 	}
+	for i := range scan.copies {
+		if scan.copies[i].sb.VolumeCount > 1 {
+			continue
+		}
+		// No contiguity check here on purpose: with one file there is nothing to
+		// line up, and refusing on a number nobody has authenticated yet would
+		// throw away a container whose other header copy is perfectly good.
+		// verifyAll checks it once the key has settled which copy is real.
+		v := &volume{path: path, f: f, size: info.Size(), scan: scan}
+		v.use(i)
+		set := &volumeSet{shortfall: shortfall}
+		set.add(v)
+		return set, v.sb, v.source(), nil
+	}
 	f.Close()
-	return nil, nil, "", firstErr
+	return nil, nil, "", shortfall
 }
 
 // openSet opens every file of a split container, with sb as the description of
@@ -610,5 +721,24 @@ func (vs *volumeSet) verifyAll(keys *crypto.Keys) error {
 			return fmt.Errorf("%s (volume %d of %d): %w", filepath.Base(v.path), i+1, len(vs.vols), err)
 		}
 	}
+	if err := vs.checkCount(); err != nil {
+		return err
+	}
 	return vs.checkContiguous()
+}
+
+// checkCount holds the number of files that were opened against the number the
+// first volume's header gives, which means something once that header has been
+// authenticated. When they differ the reason is usually known already: the
+// other files were looked for, and one of them was not there.
+func (vs *volumeSet) checkCount() error {
+	declared := vs.First().sb.VolumeCount
+	if int(declared) == len(vs.vols) {
+		return nil
+	}
+	if vs.shortfall != nil {
+		return vs.shortfall
+	}
+	return fmt.Errorf("%s belongs to a container in %d files, and was opened as one of %d",
+		filepath.Base(vs.First().path), declared, len(vs.vols))
 }

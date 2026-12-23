@@ -220,3 +220,43 @@ func TestNewFilterRejectsBadPattern(t *testing.T) {
 		t.Fatal("NewFilterWith succeeded on an invalid regular expression")
 	}
 }
+
+// The same name in the two spellings Unicode has for it. They look alike in
+// every listing, and a rule written in one passed by a file named in the other.
+func TestFilterComparesNamesHoweverTheyAreComposed(t *testing.T) {
+	const composed, decomposed = "B\u00fccher", "Bu\u0308cher"
+	for name, spec := range map[string]config.Source{
+		"excludedPaths":          {ExcludedPaths: []string{"x/" + composed}},
+		"excludedPathPrefixes":   {ExcludedPathPrefixes: []string{"x/" + composed[:3]}},
+		"excludedPathPatterns":   {ExcludedPathPatterns: []string{"^x/B[" + composed[1:3] + "]cher$"}},
+		"excludedDirectoryNames": {ExcludedDirectoryNames: []string{composed}},
+		"typed decomposed":       {ExcludedPaths: []string{"x/" + decomposed}},
+		"pattern decomposed":     {ExcludedPathPatterns: []string{decomposed}},
+	} {
+		for _, fold := range []bool{false, true} {
+			f := mustFilter(t, spec, Options{CaseInsensitive: fold})
+			for _, path := range []string{composed, decomposed} {
+				if v := f.Dir("x/" + path); v.Include {
+					t.Errorf("%s (fold %v): %+q is not excluded: %s", name, fold, path, v.Reason)
+				}
+			}
+			if v := f.Dir("x/Bucher"); !v.Include {
+				t.Errorf("%s (fold %v): Bucher is another name, and was excluded: %s", name, fold, v.Reason)
+			}
+		}
+	}
+}
+
+// Nothing in a source has a path that begins with a separator, so a prefix that
+// does would match nothing, silently.
+func TestFilterPrefixMayStartWithASeparator(t *testing.T) {
+	for _, prefix := range []string{`\secret`, `.\secret`, "./secret", "secret"} {
+		f := mustFilter(t, config.Source{ExcludedPathPrefixes: []string{prefix}}, Options{})
+		if v := f.Dir("secret"); v.Include {
+			t.Errorf("the prefix %q does not cover the directory it names", prefix)
+		}
+		if v := f.Dir("not-secret"); !v.Include {
+			t.Errorf("the prefix %q covers a path that merely contains it", prefix)
+		}
+	}
+}

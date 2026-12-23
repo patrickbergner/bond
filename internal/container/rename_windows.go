@@ -2,7 +2,11 @@
 
 package container
 
-import "golang.org/x/sys/windows"
+import (
+	"golang.org/x/sys/windows"
+
+	"github.com/patrickbergner/bond/internal/fileuse"
+)
 
 func renameNoReplace(oldPath, newPath string) error {
 	oldPtr, err := windows.UTF16PtrFromString(oldPath)
@@ -13,5 +17,7 @@ func renameNoReplace(oldPath, newPath string) error {
 	if err != nil {
 		return err
 	}
-	return windows.MoveFileEx(oldPtr, newPtr, windows.MOVEFILE_WRITE_THROUGH)
+	return fileuse.Retry(func() error {
+		return windows.MoveFileEx(oldPtr, newPtr, windows.MOVEFILE_WRITE_THROUGH)
+	})
 }

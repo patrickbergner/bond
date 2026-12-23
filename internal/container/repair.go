@@ -44,7 +44,8 @@ func (r *RepairResult) Repaired() int { return len(r.RepairedData) + len(r.Repai
 // The repaired set is assembled under staging names beside dst, verified in
 // full, and only then moved into place without replacing anything. A repair
 // that fails or is interrupted therefore leaves nothing behind: a file named
-// like a repaired container is one.
+// like a repaired container is one. The exception is a repair that has already
+// succeeded and cannot be moved into place, which is kept and named.
 func Repair(ctx context.Context, r *Reader, dst string, report Report, progress func(stripe, total int)) (*RepairResult, error) {
 	if !r.unlocked {
 		return nil, fmt.Errorf("the container is locked")
@@ -73,6 +74,10 @@ func Repair(ctx context.Context, r *Reader, dst string, report Report, progress 
 		return nil, err
 	}
 
+	staging := dst + StagingSuffix
+	if err := CheckStaging(staging, r.Paths()); err != nil {
+		return nil, err
+	}
 	if err := ValidatePublication(filepath.Dir(dst), dst); err != nil {
 		return nil, err
 	}
@@ -81,14 +86,14 @@ func Repair(ctx context.Context, r *Reader, dst string, report Report, progress 
 	// was, including the header, the key slots and the manifest. A split
 	// container is copied volume for volume, keeping the numbering.
 	split := r.vols.Count() > 1
-	out, err := copySet(ctx, r.vols, dst+stagingSuffix)
+	out, err := copySet(ctx, r.vols, staging)
 	if err != nil {
 		return nil, err
 	}
-	published := false
+	keep := false
 	defer func() {
 		out.Close()
-		if !published {
+		if !keep {
 			out.Remove()
 		}
 	}()
@@ -119,26 +124,28 @@ func Repair(ctx context.Context, r *Reader, dst string, report Report, progress 
 	if err != nil {
 		return nil, fmt.Errorf("the repaired copy does not read back: %w", err)
 	}
+	if after.DirtyPadding {
+		// Rebuilding shards cannot help: these ones authenticate, and hold what
+		// a restore refuses.
+		return nil, ErrPadding
+	}
 	if !after.Healthy() {
 		return nil, fmt.Errorf("the repaired copy is still damaged; the recovery data was not enough")
 	}
 	result.Report = after
 
-	staged := &volumeWriter{base: dst + stagingSuffix, split: split}
+	staged := &volumeWriter{base: staging, split: split}
 	for i, path := range out.paths {
 		staged.files = append(staged.files, &volumeFile{path: path, index: i})
 	}
+	keep = true
 	paths, err := staged.Publish(dst)
 	if err != nil {
-		return nil, fmt.Errorf("publishing the repaired container: %w", err)
+		return nil, KeptInStaging(err, out.paths, dst)
 	}
-	published = true
 	result.Paths = paths
 	return result, nil
 }
-
-// stagingSuffix marks a repaired set that has not been verified yet.
-const stagingSuffix = ".partial"
 
 // verifyStaged re-opens a freshly written set and checks all of it: both copies
 // of every piece of metadata under the keys already in hand, then every shard.

@@ -91,6 +91,16 @@ func TestExpectedWriterTellsAForgeryFromTheRealThing(t *testing.T) {
 	}
 }
 
+// That one copy of the header is damaged is true, and is not why the container is
+// refused: the other one is whole, and signed by somebody else.
+func TestWrongWriterIsNamedDespiteADamagedHeader(t *testing.T) {
+	path := build(t, []byte("signed, by somebody else"), Options{ShardSize: 8192, Signer: writerKey(t, 0x33)})
+	corrupt(t, path, 100, 4)
+	if _, err := unlockExpecting(path, writerKey(t, 0x22).Public(), crypto.Passphrase(testPass)); err == nil || !strings.Contains(err.Error(), "not by the expected") {
+		t.Errorf("error = %v, want the writer named as the reason", err)
+	}
+}
+
 // A signed container's signature lives in its headers, which key changes and
 // repairs leave as they are.
 func TestSignatureSurvivesKeyChangesAndRepair(t *testing.T) {
@@ -212,4 +222,76 @@ func TestVerifySignedNeedsNoKeyAndMissesNothing(t *testing.T) {
 	mutate(t, "payload", func(size int64) int64 { return format.SuperblockSize + 10 })
 	mutate(t, "mirror", func(size int64) int64 { return size - 100 })
 	mutate(t, "manifest copy", func(size int64) int64 { return size - format.SuperblockSize - 40 })
+}
+
+// The slot tables are the one part of a container its writer does not sign, and
+// the part without which nothing opens it. "OK" about a container that has lost
+// both is the worst answer this check could give.
+func TestVerifySignedLooksAtTheKeySlots(t *testing.T) {
+	writer := writerKey(t, 0x71)
+	pristine := build(t, bytes.Repeat([]byte("signed "), 3000), Options{ShardSize: 8192, Signer: writer})
+	check := func(damage func(raw []byte)) (*SignedReport, error) {
+		t.Helper()
+		raw, err := os.ReadFile(pristine)
+		if err != nil {
+			t.Fatal(err)
+		}
+		damage(raw)
+		path := filepath.Join(t.TempDir(), "damaged.bond")
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return VerifySigned(path, writer.Public())
+	}
+
+	if rep, err := check(func([]byte) {}); err != nil || len(rep.Notices) != 0 {
+		t.Fatalf("an intact container: %+v, %v", rep, err)
+	}
+	if _, err := check(func(raw []byte) { clear(raw[format.SlotTableAOffset:format.PayloadOffset]) }); !errors.Is(err, format.ErrNoSlotTable) {
+		t.Errorf("both key-slot tables gone: got %v, want ErrNoSlotTable", err)
+	}
+	for name, damage := range map[string]func(raw []byte){
+		"one table gone":             func(raw []byte) { clear(raw[format.SlotTableBOffset:format.PayloadOffset]) },
+		"a flipped bit in a record":  func(raw []byte) { raw[format.SlotTableAOffset+64+120] ^= 1 },
+		"a flipped bit in a padding": func(raw []byte) { raw[format.PayloadOffset-1] ^= 1 },
+	} {
+		if rep, err := check(damage); err != nil || len(rep.Notices) != 1 || !strings.Contains(rep.Notices[0], "key-slot tables") {
+			t.Errorf("%s: %+v, %v; want it reported", name, rep, err)
+		}
+	}
+}
+
+// Bytes missing from the end are spare copies here as well: a repair puts them
+// back, so this check has to report them and not call the file altered.
+func TestVerifySignedReportsALostTail(t *testing.T) {
+	writer := writerKey(t, 0x72)
+	path := build(t, bytes.Repeat([]byte("signed "), 3000), Options{ShardSize: 8192, Signer: writer})
+	probe := openUnlocked(t, path)
+	need := int64(probe.Superblock().TailOffset + probe.Superblock().TailLength)
+	probe.Close()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		size    int64
+		notices int
+	}{
+		{info.Size() - 1, 1}, // the mirror
+		{need, 2},            // and the second manifest copy
+	} {
+		if err := os.Truncate(path, tc.size); err != nil {
+			t.Fatal(err)
+		}
+		if rep, err := VerifySigned(path, writer.Public()); err != nil || len(rep.Notices) != tc.notices {
+			t.Errorf("cut to %d bytes: %+v, %v; want %d notices", tc.size, rep, err, tc.notices)
+		}
+	}
+	if err := os.Truncate(path, need-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifySigned(path, writer.Public()); err == nil || !strings.Contains(err.Error(), "cut short") {
+		t.Errorf("cut into the first manifest copy: %v, want it refused as cut short", err)
+	}
 }

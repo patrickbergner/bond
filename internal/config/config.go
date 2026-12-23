@@ -6,9 +6,10 @@
 // target can say compressionLevel 0 for a tree of video files without
 // restating the rest.
 //
-// Unknown JSON keys are a load error. A typo in a filter name would otherwise
-// silently widen a backup, which is the one class of mistake nobody notices
-// until a restore.
+// Unknown JSON keys are a load error, and so is a key given twice in one object.
+// A typo in a filter name would otherwise silently widen a backup, and so would
+// a second "excludedPaths" further down, which replaces the first – the one
+// class of mistake nobody notices until a restore.
 package config
 
 import (
@@ -21,6 +22,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/patrickbergner/bond/internal/format"
 )
 
 // Encryption methods, the primary key slot of a container.
@@ -235,7 +238,7 @@ func Parse(data []byte) (*Config, error) {
 		return nil, fmt.Errorf("parsing control file: trailing content after the top-level object")
 	}
 
-	var problems []string
+	problems := repeatedKeys(data)
 	if len(cfg.Targets) == 0 {
 		problems = append(problems, "targets: at least one target is required")
 	}
@@ -274,12 +277,74 @@ func Parse(data []byte) (*Config, error) {
 
 		problems = append(problems, validateSettings(where+": settings", t.Settings)...)
 		t.effective = merge(global, t.Settings)
+
+		// Counted where the slots of a container are settled: the primary one
+		// can come from the global block and the others from the target's.
+		slots := len(t.effective.KeySlots)
+		if t.effective.EncryptionMethod != EncryptionRecipient {
+			slots++
+		}
+		if slots > format.MaxSlots {
+			problems = append(problems, fmt.Sprintf("%s: %d key slots, counting the one encryptionMethod makes; a container holds at most %d", where, slots, format.MaxSlots))
+		}
 	}
 
 	if len(problems) > 0 {
 		return nil, &Error{Problems: problems}
 	}
 	return &cfg, nil
+}
+
+// repeatedKeys lists the keys that stand twice in one object.
+//
+// The JSON decoder takes the last one and says nothing, and to it "excludedPaths"
+// and "ExcludedPaths" are the same key. data has been decoded once already, so
+// it is known to be valid JSON.
+func repeatedKeys(data []byte) []string {
+	var problems []string
+	dec := json.NewDecoder(bytes.NewReader(data))
+
+	var value func(where string) bool
+	value = func(where string) bool {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch tok {
+		case json.Delim('{'):
+			var seen []string
+			for dec.More() {
+				key, err := dec.Token()
+				if err != nil {
+					return false
+				}
+				name, _ := key.(string)
+				for _, s := range seen {
+					if strings.EqualFold(s, name) {
+						problems = append(problems, fmt.Sprintf("%s%q is given twice in one object, and only the last one would count; put both into one", where, name))
+						break
+					}
+				}
+				seen = append(seen, name)
+				if !value(where + name + ": ") {
+					return false
+				}
+			}
+		case json.Delim('['):
+			at := strings.TrimSuffix(where, ": ")
+			for i := 0; dec.More(); i++ {
+				if !value(fmt.Sprintf("%s[%d]: ", at, i)) {
+					return false
+				}
+			}
+		default:
+			return true
+		}
+		_, err = dec.Token() // the closing delimiter
+		return err == nil
+	}
+	value("")
+	return problems
 }
 
 // Target finds a target by id, case-insensitively.
@@ -439,6 +504,9 @@ func validateSettings(where string, s *Settings) []string {
 	}
 	for i, slot := range s.KeySlots {
 		at := fmt.Sprintf("%s: keySlots[%d]", where, i)
+		if err := CheckLabel(slot.Label); err != nil {
+			problems = append(problems, fmt.Sprintf("%s: %v", at, err))
+		}
 		if !oneOf(slot.Type, slotTypes) {
 			problems = append(problems, fmt.Sprintf("%s: type %q must be one of %s", at, slot.Type, strings.Join(slotTypes, ", ")))
 			continue
@@ -493,6 +561,16 @@ func validateSettings(where string, s *Settings) []string {
 		}
 	}
 	return problems
+}
+
+// CheckLabel refuses a key-slot label that a container cannot store. The limit is
+// in bytes, which is not what anybody counts, so the message gives both.
+func CheckLabel(label string) error {
+	if len(label) <= format.MaxLabelLen {
+		return nil
+	}
+	return fmt.Errorf("the label %q is %d bytes long, and a key slot has room for %d (a letter outside ASCII takes two or more)",
+		label, len(label), format.MaxLabelLen)
 }
 
 func oneOf(v string, allowed []string) bool {

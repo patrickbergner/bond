@@ -337,7 +337,7 @@ func TestWriterSurvivesFileChangingUnderneathIt(t *testing.T) {
 		w.OnWarning = func(p, msg string) { warned = msg }
 
 		short := strings.Repeat("x", 100)
-		if err := w.writeRegular("rotating.log", strings.NewReader(short), promised, 0o644, time.Now()); err != nil {
+		if _, err := w.writeRegular("rotating.log", strings.NewReader(short), promised, 0o644, time.Now()); err != nil {
 			t.Fatalf("writeRegular: %v", err)
 		}
 		if err := w.Close(); err != nil {
@@ -378,7 +378,7 @@ func TestWriterSurvivesFileChangingUnderneathIt(t *testing.T) {
 		w.OnWarning = func(p, msg string) { warned = msg }
 
 		long := strings.Repeat("y", promised*2)
-		if err := w.writeRegular("growing.log", strings.NewReader(long), promised, 0o644, time.Now()); err != nil {
+		if _, err := w.writeRegular("growing.log", strings.NewReader(long), promised, 0o644, time.Now()); err != nil {
 			t.Fatalf("writeRegular: %v", err)
 		}
 		if err := w.Close(); err != nil {

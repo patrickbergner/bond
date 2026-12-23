@@ -74,9 +74,11 @@ COMMANDS
                                           everything
 
 A passphrase is asked for at the terminal. For unattended runs
---passphrase-file <path> is the recommended form; --passphrase-env <name> and
---passphrase <text> also work, the last with a warning, because a command
-line is visible to every other process and lands in shell history.
+--passphrase-file <path> is the recommended form: the first line of a text
+file, in UTF-8 or in the UTF-16 that Windows PowerShell writes.
+--passphrase-env <name> and --passphrase <text> also work, the last with a
+warning, because a command line is visible to every other process and lands
+in shell history. A key that no target of a backup would use is an error.
 
 
 KEYS
@@ -96,6 +98,8 @@ writes 128 KiB - the same work on a one-terabyte backup as on a one-megabyte
 one. Only "bond rekey" re-encrypts anything, and it says so before it starts.
 A removed or rotated key stops opening the container at once, but still
 opens a copy of the file made earlier; "bond rekey" is what changes that.
+"bond keys rotate-passphrase" replaces the passphrase the container was
+opened with; --slot names another one.
 
 A public key can lock a backup and never open one, but it cannot vouch for
 one either: anyone who has it can write a container the recovery card opens.
@@ -131,12 +135,15 @@ Its outputPath and workPath use {{CONFIG_DIR}}, the folder holding the control
 file; {{TOOL_DIR}}, {{HOME}}, {{TARGET_ID}}, {{DATE}} and {{TIMESTAMP}} work
 there too. Left out, both default to this folder ({{TOOL_DIR}}), and BOND then
 refuses a control file kept anywhere else rather than write beside the binary.
+Both have to be on one filesystem, and neither may lie inside a source unless
+the source's filters leave it out: every backup would hold the ones before it.
 
-Unknown keys are a load error: a misspelled filter would otherwise silently
-widen a backup.
+Unknown keys are a load error, and so is a key given twice: a misspelled
+filter would otherwise silently widen a backup.
 
 Each source is a directory tree plus filters, all matched against the
-source-relative path with "/" separators (case-insensitively on Windows):
+source-relative path with "/" separators (case-insensitively on Windows and
+macOS):
 
   includedPaths / excludedPaths
         Literal paths. Naming a directory covers its whole subtree.
@@ -188,8 +195,8 @@ maxVolumeBytes splits a container into numbered files, for object stores that
 cap a single upload. Each volume carries its own header - twice, once at each
 end of the file - and its own checksum file, so any one of them finds the
 rest: "bond restore backup.bond.003" works as well as starting from the
-first, and "bond verify --quick" checks every volume of the set. Shards are
-cut to fit, so no volume is larger than maxVolumeBytes.
+first, and "bond verify --quick" checks every volume of the set and that none
+is missing. Shards are cut to fit, so no volume is larger than maxVolumeBytes.
 
 
 THE RESTORE DRILL
@@ -211,7 +218,8 @@ scratch directory, compare a few files, delete it.
 
 The destination directory should be empty: a file that is already there stops
 the restore unless --overwrite is given, because an occupied destination
-usually means the wrong one was named.
+usually means the wrong one was named. With it, a file is replaced once its
+new content is complete.
 
 
 MORE

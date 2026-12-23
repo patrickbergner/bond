@@ -8,14 +8,15 @@
 // constants, so a constant that moved would move in both and every test would
 // still pass; this reader would stop working.
 //
-// It handles what §11 handles – a passphrase or key-file slot, one file or a
-// split set, with or without recovery data, and a writer signature when it is
-// told which writer to expect – and nothing else. It does not
-// repair, does not use parity, and stops at the first thing that does not
+// It handles what §11 handles – a passphrase, a key file or a printed recovery
+// key, one file or a split set, with or without recovery data, and a writer
+// signature when it is told which writer to expect – and nothing else. It does
+// not repair, does not use parity, and stops at the first thing that does not
 // authenticate. The result is the compressed stream: an xz stream, or a tar if
 // the manifest says "compression": "none".
 //
 //	go run ./tools/handread -passphrase-file pass.txt -o stream.xz backup.bond
+//	go run ./tools/handread -recovery-key-file card.txt -o stream.xz backup.bond
 //	go run ./tools/handread -keyfile usb.key backup.bond.001 backup.bond.002 | xz -d | tar -xf -
 //	go run ./tools/handread -expect-writer writer.key.pub -passphrase-file pass.txt backup.bond >/dev/null
 package main
@@ -23,10 +24,12 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/hmac"
 	"crypto/mldsa"
+	"crypto/mlkem"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/base64"
@@ -38,6 +41,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode/utf16"
 
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/chacha20poly1305"
@@ -45,8 +49,9 @@ import (
 )
 
 func main() {
-	var passphraseFile, keyfile, out, expectWriter string
+	var passphraseFile, keyfile, recoveryFile, out, expectWriter string
 	flag.StringVar(&passphraseFile, "passphrase-file", "", "file whose first line is the passphrase")
+	flag.StringVar(&recoveryFile, "recovery-key-file", "", "file with a BOND-R1-… recovery key in it, such as a recovery card")
 	flag.StringVar(&expectWriter, "expect-writer", "", "a .pub file from \"bond keygen --signing-key\"; refuse anything it did not sign")
 	flag.StringVar(&keyfile, "keyfile", "", "32-byte key file")
 	flag.StringVar(&out, "o", "", "where to write the stream (default: standard output)")
@@ -54,17 +59,21 @@ func main() {
 
 	var s secret
 	switch {
-	case passphraseFile != "" && keyfile == "":
+	case passphraseFile != "" && keyfile == "" && recoveryFile == "":
 		data, err := os.ReadFile(passphraseFile)
 		fail(err)
-		line, _, _ := strings.Cut(string(data), "\n")
-		s.passphrase = []byte(strings.TrimRight(line, "\r"))
-	case keyfile != "" && passphraseFile == "":
+		s.passphrase, s.asRead = firstLine(data)
+	case keyfile != "" && passphraseFile == "" && recoveryFile == "":
 		data, err := os.ReadFile(keyfile)
 		fail(err)
 		s.keyfile = data
+	case recoveryFile != "" && passphraseFile == "" && keyfile == "":
+		data, err := os.ReadFile(recoveryFile)
+		fail(err)
+		s.recovery, err = recoverySeed(string(data))
+		fail(err)
 	default:
-		fail(errors.New("give exactly one of -passphrase-file and -keyfile, then the container's files in order"))
+		fail(errors.New("give exactly one of -passphrase-file, -keyfile and -recovery-key-file, then the container's files in order"))
 	}
 
 	if expectWriter != "" {
@@ -91,11 +100,114 @@ func fail(err error) {
 	}
 }
 
-// secret is a passphrase or the bytes of a key file.
+// secret is one of a passphrase, the bytes of a key file and the 32 bytes that a
+// recovery key stands for.
 type secret struct {
 	passphrase []byte
+	asRead     []byte // the passphrase file's first line byte for byte, where that is something else
 	keyfile    []byte
+	recovery   []byte
 	writer     []byte // a writer's public key, Ed25519 ‖ ML-DSA-65; nil when none is expected
+}
+
+// firstLine takes the passphrase out of a text file. NERDME §4: the file may be
+// UTF-16 or carry a byte order mark, and up to BOND 2.4.0 such a file was hashed
+// as it was, so what it says byte for byte is the second thing to try.
+func firstLine(data []byte) (text, asRead []byte) {
+	raw, _, _ := bytes.Cut(data, []byte("\n"))
+	raw = bytes.TrimRight(raw, "\r")
+	order := binary.ByteOrder(binary.LittleEndian)
+	switch {
+	case bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}):
+		return raw[3:], raw
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		order = binary.BigEndian
+	case !bytes.HasPrefix(data, []byte{0xff, 0xfe}):
+		return raw, nil
+	}
+	var units []uint16
+	for i := 2; i+1 < len(data); i += 2 {
+		units = append(units, order.Uint16(data[i:]))
+	}
+	line, _, _ := strings.Cut(string(utf16.Decode(units)), "\n")
+	return []byte(strings.TrimRight(line, "\r")), raw
+}
+
+// recoverySeed finds a recovery key in text and reads it back, NERDME §4: after
+// the prefix BOND-R1, 55 characters of Crockford's base32, which are 32 bytes of
+// seed, two bytes of checksum and three spare bits.
+func recoverySeed(text string) ([]byte, error) {
+	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	for line := range strings.SplitSeq(text, "\n") {
+		key := strings.ToUpper(strings.TrimSpace(line))
+		if !strings.HasPrefix(key, "BOND-R1-") {
+			continue // the card has other lines, and the key inside one of them again
+		}
+		key = strings.NewReplacer("-", "", "I", "1", "L", "1", "O", "0").Replace(strings.TrimPrefix(key, "BOND-R1-"))
+		if len(key) != 55 {
+			return nil, fmt.Errorf("the recovery key has %d characters after BOND-R1, not 55", len(key))
+		}
+		var out []byte
+		var buffer, bits uint
+		for _, c := range key {
+			v := strings.IndexRune(alphabet, c)
+			if v < 0 {
+				return nil, fmt.Errorf("%q does not occur in a recovery key", c)
+			}
+			buffer = buffer<<5 | uint(v)
+			bits += 5
+			if bits >= 8 {
+				bits -= 8
+				out = append(out, byte(buffer>>bits))
+			}
+		}
+		seed, checksum := out[:32], out[32:]
+		if sum := sha256.Sum256(append([]byte("BOND-RECOVERY-V1"), seed...)); !bytes.Equal(sum[:2], checksum) || buffer&7 != 0 {
+			return nil, errors.New("the recovery key's checksum is wrong; a character was probably misread")
+		}
+		return seed, nil
+	}
+	return nil, errors.New("no line starting with BOND-R1- was found")
+}
+
+// recipientKEK is the key-encryption key of a recipient slot, NERDME §4. The seed
+// gives both private keys; exchange is what the slot stores, the ephemeral X25519
+// public key and the ML-KEM-1024 ciphertext.
+func recipientKEK(seed, salt, exchange []byte) ([]byte, error) {
+	if len(exchange) != 32+mlkem.CiphertextSize1024 {
+		return nil, fmt.Errorf("the slot holds %d bytes of key exchange, not %d", len(exchange), 32+mlkem.CiphertextSize1024)
+	}
+	xSeed, err := hkdf.Key(sha512.New, seed, nil, "bond/v1/recipient-x25519", 32)
+	if err != nil {
+		return nil, err
+	}
+	xPrivate, err := ecdh.X25519().NewPrivateKey(xSeed)
+	if err != nil {
+		return nil, err
+	}
+	mSeed, err := hkdf.Key(sha512.New, seed, nil, "bond/v1/recipient-mlkem", 64)
+	if err != nil {
+		return nil, err
+	}
+	mPrivate, err := mlkem.NewDecapsulationKey1024(mSeed)
+	if err != nil {
+		return nil, err
+	}
+
+	ephemeral, err := ecdh.X25519().NewPublicKey(exchange[:32])
+	if err != nil {
+		return nil, err
+	}
+	first, err := xPrivate.ECDH(ephemeral)
+	if err != nil {
+		return nil, err
+	}
+	second, err := mPrivate.Decapsulate(exchange[32:])
+	if err != nil {
+		return nil, err
+	}
+	public := append(xPrivate.PublicKey().Bytes(), mPrivate.EncapsulationKey().Bytes()...)
+	return hkdf512(tuple(first, second, exchange, public), salt, "bond/v2/recipient-kek")
 }
 
 // parseWriterPublic reads the bondwp1… line of a writer's .pub file.
@@ -272,10 +384,15 @@ func masterKey(table []byte, h *header, s secret) ([]byte, error) {
 		kdfParams := rec[64:76] // memory KiB, passes, lanes
 		wrapLen := int(le.Uint32(rec[76:]))
 		commitment := rec[80:112]
-		if 112+wrapLen > size {
+		if 112+wrapLen+2 > size {
 			return nil, errors.New("key-slot record has an impossible wrapped length")
 		}
 		wrapped := rec[112 : 112+wrapLen]
+		exchangeAt := 112 + wrapLen + 2 + int(le.Uint16(rec[112+wrapLen:])) // past the label
+		if exchangeAt+4 > size || exchangeAt+4+int(le.Uint32(rec[exchangeAt:])) > size {
+			return nil, errors.New("key-slot record has an impossible label or key exchange")
+		}
+		exchange := rec[exchangeAt+4 : exchangeAt+4+int(le.Uint32(rec[exchangeAt:]))]
 
 		var kek, params []byte
 		var err error
@@ -289,6 +406,12 @@ func masterKey(table []byte, h *header, s secret) ([]byte, error) {
 			if err != nil {
 				return nil, err
 			}
+		case slotType == 4 && s.recovery != nil:
+			kek, err = recipientKEK(s.recovery, salt, exchange)
+			if err != nil {
+				return nil, err
+			}
+			params = exchange
 		default:
 			continue // not a slot this secret is for
 		}
@@ -344,14 +467,19 @@ func read(paths []string, s secret) (stream, manifest []byte, err error) {
 		return nil, nil, fmt.Errorf("this container is in %d files, %d were given", h.volumeCount, len(paths))
 	}
 
-	// Steps 2 and 3: table A, then table B.
+	// Steps 2 and 3: table A, then table B – and all of it once more with the
+	// passphrase file's bytes as they are, if those are something else.
 	var fmk []byte
-	for _, at := range []int{slotTableA, slotTableA + slotTableSize} {
-		if len(files[0]) < at+slotTableSize {
-			break
-		}
-		if fmk, err = masterKey(files[0][at:at+slotTableSize], h, s); err == nil {
-			break
+	tries := []secret{s}
+	if s.asRead != nil {
+		tries = append(tries, secret{passphrase: s.asRead})
+	}
+	for _, try := range tries {
+		for _, at := range []int{slotTableA, slotTableA + slotTableSize} {
+			if fmk != nil || len(files[0]) < at+slotTableSize {
+				break
+			}
+			fmk, err = masterKey(files[0][at:at+slotTableSize], h, try)
 		}
 	}
 	if fmk == nil {

@@ -43,6 +43,15 @@ func Rekey(ctx context.Context, r *container.Reader, dst string, keys []containe
 	started := time.Now()
 	old := r.Manifest()
 	sb := r.Superblock()
+	work := filepath.Join(workDir, filepath.Base(dst)+container.StagingSuffix)
+	if err := container.CheckStaging(work, r.Paths()); err != nil {
+		return nil, err
+	}
+	// The shards of the old container were cut for the volumes it had.
+	shardSize, err := fitShard(int64(sb.ShardSize), maxVolumeBytes)
+	if err != nil {
+		return nil, err
+	}
 	if err := container.ValidatePublication(workDir, dst); err != nil {
 		return nil, err
 	}
@@ -51,9 +60,8 @@ func Rekey(ctx context.Context, r *container.Reader, dst string, keys []containe
 	if err != nil {
 		return nil, err
 	}
-	work := filepath.Join(workDir, filepath.Base(dst)+".partial")
 	w, err := container.Create(work, container.Options{
-		ShardSize:       int64(sb.ShardSize),
+		ShardSize:       shardSize,
 		Keys:            keys,
 		Unencrypted:     unencrypted,
 		RecoveryPercent: old.RecoveryPercent,
@@ -88,11 +96,11 @@ func Rekey(ctx context.Context, r *container.Reader, dst string, keys []containe
 	if err := w.Validate(work); err != nil {
 		return nil, fmt.Errorf("the completed staging container fails authenticated readback: %w", err)
 	}
+	finished = true
 	paths, err := w.Publish(dst)
 	if err != nil {
-		return nil, err
+		return nil, container.KeptInStaging(err, w.Paths(), dst)
 	}
-	finished = true
 	if err := w.Validate(paths[0]); err != nil {
 		return nil, fmt.Errorf("the published container fails authenticated readback: %w", err)
 	}

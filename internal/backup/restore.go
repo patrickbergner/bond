@@ -5,12 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"runtime"
 	"strings"
 	"time"
-
-	"golang.org/x/text/cases"
-	"golang.org/x/text/unicode/norm"
 
 	"github.com/patrickbergner/bond/internal/archive"
 	"github.com/patrickbergner/bond/internal/container"
@@ -57,6 +53,11 @@ func (e *IncompleteRestoreError) Unwrap() error { return ErrIncompleteRestore }
 // authenticated as it is read, so nothing that failed its tag ever reaches the
 // decompressor, and every archive name is checked before a single file is
 // created.
+//
+// Once anything may have been written the result comes back along with the
+// error, saying how much is on disk. The stream's digest, and what follows its
+// end, can only be checked when all of it has been read, so an error from there
+// is about files that have already been restored.
 func Restore(ctx context.Context, r *container.Reader, opts RestoreOptions) (*RestoreResult, error) {
 	started := time.Now()
 	if !r.Unlocked() {
@@ -65,6 +66,11 @@ func Restore(ctx context.Context, r *container.Reader, opts RestoreOptions) (*Re
 
 	if opts.Dest == "" {
 		return nil, fmt.Errorf("no destination was given")
+	}
+
+	// Before anything is started that would have to be stopped again.
+	if err := checkNameCollisions(r.Manifest().Index, opts.Include); err != nil {
+		return nil, err
 	}
 
 	stream, err := r.Stream()
@@ -91,10 +97,6 @@ func Restore(ctx context.Context, r *container.Reader, opts RestoreOptions) (*Re
 		// The authenticated manifest says the stream is raw tar.
 	default:
 		return nil, fmt.Errorf("unsupported compression format %q", r.Manifest().Compression.Format)
-	}
-
-	if err := checkCaseCollisions(r.Manifest().Index); err != nil {
-		return nil, err
 	}
 
 	// Digests recorded at backup time are checked against what lands on disk,
@@ -156,26 +158,27 @@ func Restore(ctx context.Context, r *container.Reader, opts RestoreOptions) (*Re
 			}
 		},
 	})
+	result.Stats = stats
+	result.Elapsed = time.Since(started)
 	if err != nil {
 		if closer != nil {
 			closer.Close()
 		}
-		return nil, err
+		return result, err
 	}
 	if closer != nil {
 		if err := closer.Close(); err != nil {
-			return nil, fmt.Errorf("the compressed stream did not end cleanly: %w", err)
+			return result, fmt.Errorf("the compressed stream did not end cleanly: %w", err)
 		}
 	}
 	// A tar reader stops at the archive's end marker and a decompressor at the
 	// end of its stream; neither asks for what follows. What follows is the
 	// container's padding, and it is read here so that the restore has
-	// authenticated every shard, not only the ones that carried data.
+	// authenticated every shard, not only the ones that carried data. It is also
+	// what makes the reader compare the stream with its digest.
 	if _, err := io.Copy(io.Discard, stream); err != nil {
-		return nil, fmt.Errorf("the end of the container did not authenticate: %w", err)
+		return result, fmt.Errorf("the files were written, and then the container turned out not to be sound to its end: %w", err)
 	}
-
-	result.Stats = stats
 	result.Elapsed = time.Since(started)
 	if r.Manifest().IndexStored && indexPosition != len(r.Manifest().Index) {
 		return result, fmt.Errorf("archive ended after %d entries, manifest index records %d", indexPosition, len(r.Manifest().Index))
@@ -194,52 +197,6 @@ func Restore(ctx context.Context, r *container.Reader, opts RestoreOptions) (*Re
 	}
 	return result, nil
 }
-
-// checkCaseCollisions refuses a restore whose entries cannot all coexist on this
-// filesystem.
-//
-// A container written on Linux can hold Report.txt and report.txt. On Windows
-// they are one file: without --overwrite the second one fails with "already
-// exists", which is safe but says nothing about why, and with --overwrite the
-// second silently wins and the restore reports two files where one exists. That
-// is the quiet wrong answer this tool is built not to give, so it is refused
-// before anything is written, which is the same rule the extraction path applies
-// to a name that tries to escape.
-//
-// It needs the file index; a container written with storeFileIndex off is
-// restored as before and the collision surfaces as the "already exists" error.
-func checkCaseCollisions(index []archive.FileInfo) error {
-	if !caseInsensitiveFS || len(index) == 0 {
-		return nil
-	}
-	seen := make(map[string]string, len(index))
-	for _, f := range index {
-		folded := foldName(f.Path)
-		if first, clash := seen[folded]; clash && first != f.Path {
-			return fmt.Errorf("this container holds both %q and %q, which are the same file on this system; "+
-				"restore it somewhere case is significant, or use --include to take one of them", first, f.Path)
-		}
-		seen[folded] = f.Path
-	}
-	return nil
-}
-
-// foldName brings a path to the form in which Windows and macOS compare names:
-// Unicode case folding, which is not the same as lower-casing ("ẞ" and "ß",
-// "Σ" and "ς"), over normalization form C, because APFS treats a precomposed
-// character and its decomposed spelling as one name.
-func foldName(path string) string {
-	return norm.NFC.String(nameFolder.String(norm.NFC.String(path)))
-}
-
-var nameFolder = cases.Fold()
-
-// caseInsensitiveFS is where two names differing only in case are one file.
-// It goes by platform, not by asking the destination: a case-sensitive volume
-// on macOS or a case-sensitive directory on Windows is refused a restore it
-// could have taken, which is the safe direction to be wrong in, and --include
-// is the way round it.
-const caseInsensitiveFS = runtime.GOOS == "windows" || runtime.GOOS == "darwin"
 
 func truncate(s []string, n int) []string {
 	if len(s) <= n {

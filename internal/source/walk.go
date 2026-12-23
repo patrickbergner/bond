@@ -1,6 +1,7 @@
 package source
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -67,11 +68,39 @@ type Stats struct {
 // Total is the number of entries that will be stored.
 func (s Stats) Total() int { return s.Files + s.Dirs }
 
+// ErrSkipped is what the callback of Walk returns for an entry it did not take
+// after all, because it could not be read. The walk goes on, and the entry is
+// not counted: the stats are printed as what the backup holds.
+var ErrSkipped = errors.New("the entry was skipped")
+
+// emit hands one entry to fn, and counts it once fn has taken it.
+func (s *Stats) emit(e Entry, fn func(Entry) error) error {
+	if err := fn(e); errors.Is(err, ErrSkipped) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if e.Kind == KindDir {
+		s.Dirs++
+	} else {
+		s.Files++
+		s.Bytes += e.Size
+	}
+	return nil
+}
+
 // Walker enumerates the files a target contributes, in a stable order: sources
 // in the order the control file lists them, and each tree sorted by name.
 type Walker struct {
 	// FollowSymlinks materializes what a link points at instead of omitting it.
 	FollowSymlinks bool
+
+	// WritesTo are the directories the result of this walk is written to. A walk
+	// that comes upon one of them ends with a SelfInclusionError. Spec.Reaches
+	// finds them beforehand, by name; this is for the ways in that a name does
+	// not show, such as a link to a directory above one of them.
+	WritesTo []WriteDir
+	writesTo []fs.FileInfo // the same, looked up once per walk; nil, which is no file, for one that is not there
 
 	// OnDecision, if set, is called for every path considered, including the
 	// ones filtered out. This is what --dry-run --verbose prints.
@@ -112,6 +141,11 @@ func Prepare(target *config.Target) ([]Spec, *Layout, error) {
 // Walk calls fn for every entry that survives filtering.
 func (w *Walker) Walk(specs []Spec, fn func(Entry) error) (Stats, error) {
 	var stats Stats
+
+	w.writesTo = make([]fs.FileInfo, len(w.WritesTo))
+	for i, dir := range w.WritesTo {
+		w.writesTo[i], _ = os.Stat(dir.Path)
+	}
 
 	for _, spec := range specs {
 		info, err := os.Lstat(spec.Root)
@@ -172,12 +206,13 @@ func (w *Walker) Walk(specs []Spec, fn func(Entry) error) (Stats, error) {
 				ModTime:  info.ModTime(),
 				Expected: info,
 			}
-			stats.Files++
-			stats.Bytes += info.Size()
-			if err := fn(entry); err != nil {
+			if err := stats.emit(entry, fn); err != nil {
 				return stats, err
 			}
 			continue
+		}
+		if err := w.checkWritesTo(spec, "", info); err != nil {
+			return stats, err
 		}
 
 		root := Entry{
@@ -190,8 +225,7 @@ func (w *Walker) Walk(specs []Spec, fn func(Entry) error) (Stats, error) {
 			ModTime: info.ModTime(),
 		}
 		if root.Archive != "" {
-			stats.Dirs++
-			if err := fn(root); err != nil {
+			if err := stats.emit(root, fn); err != nil {
 				return stats, err
 			}
 		}
@@ -282,8 +316,10 @@ func (w *Walker) walkDir(spec Spec, absDir, relDir string, ancestry []fs.FileInf
 				w.warn(abs, "directory loop cut off; no archive entry was written")
 				continue
 			}
-			stats.Dirs++
-			if err := fn(Entry{
+			if err := w.checkWritesTo(spec, rel, info); err != nil {
+				return err
+			}
+			if err := stats.emit(Entry{
 				Source:   spec.Index,
 				Abs:      abs,
 				Rel:      rel,
@@ -292,7 +328,7 @@ func (w *Walker) walkDir(spec Spec, absDir, relDir string, ancestry []fs.FileInf
 				Mode:     info.Mode(),
 				ModTime:  info.ModTime(),
 				Expected: info,
-			}); err != nil {
+			}, fn); err != nil {
 				return err
 			}
 			if err := w.walkDir(spec, abs, rel, append(append([]fs.FileInfo(nil), ancestry...), info), stats, fn); err != nil {
@@ -338,9 +374,7 @@ func (w *Walker) walkDir(spec Spec, absDir, relDir string, ancestry []fs.FileInf
 			Expected: info,
 		}
 		entry.Size = info.Size()
-		stats.Files++
-		stats.Bytes += info.Size()
-		if err := fn(entry); err != nil {
+		if err := stats.emit(entry, fn); err != nil {
 			return err
 		}
 	}

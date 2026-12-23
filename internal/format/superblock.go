@@ -211,6 +211,16 @@ func (s *Superblock) Marshal() []byte {
 // ErrNotContainer means the bytes are not a BOND container at all.
 var ErrNotContainer = fmt.Errorf("not a BOND container")
 
+// VersionError is a header of a BOND format this build does not read. It has a
+// type because it is the one unreadable header that says nothing about damage:
+// a check that needs only the checksum file can still pass such a container.
+type VersionError struct{ Major, Minor uint16 }
+
+func (e *VersionError) Error() string {
+	return fmt.Sprintf("container format version %d.%d; this build understands %d.%d",
+		e.Major, e.Minor, VersionMajor, VersionMinor)
+}
+
 // Unmarshal parses a superblock without authenticating it.
 //
 // Nothing here may be trusted yet: the MAC cannot be checked until a key slot
@@ -261,8 +271,7 @@ func Unmarshal(b []byte) (*Superblock, error) {
 		return nil, fmt.Errorf("header claims to be %d bytes, want %d", got, SuperblockSize)
 	}
 	if s.VersionMajor != VersionMajor || s.VersionMinor != VersionMinor {
-		return nil, fmt.Errorf("container format version %d.%d; this build understands %d.%d",
-			s.VersionMajor, s.VersionMinor, VersionMajor, VersionMinor)
+		return nil, &VersionError{Major: s.VersionMajor, Minor: s.VersionMinor}
 	}
 	if unknown := s.Flags &^ FlagUnencrypted; unknown != 0 {
 		return nil, fmt.Errorf("container uses unsupported feature flags %#x", unknown)

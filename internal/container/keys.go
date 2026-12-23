@@ -176,28 +176,41 @@ func authenticatedHead(f *os.File, keys *crypto.Keys) (*format.Superblock, error
 //
 // Only the first volume has slot tables to skip past; the rest begin their
 // payload directly after their own header.
-func PayloadDigest(paths []string) ([]byte, error) {
+//
+// first, when it is not nil, is given every byte of the first volume, head
+// included. That file's checksum file has to be checked before a key change and
+// rewritten after it, and on a large container those would otherwise be two
+// more readings of the same bytes.
+func PayloadDigest(paths []string, first io.Writer) ([]byte, error) {
 	h := sha256.New()
 	for i, path := range paths {
-		start := int64(format.SuperblockSize)
+		start, head := int64(format.SuperblockSize), io.Writer(nil)
 		if i == 0 {
-			start = format.PayloadOffset
+			start, head = format.PayloadOffset, first
 		}
-		if err := hashFrom(h, path, start); err != nil {
+		if err := hashFrom(h, head, path, start); err != nil {
 			return nil, err
 		}
 	}
 	return h.Sum(nil), nil
 }
 
-func hashFrom(h io.Writer, path string, start int64) error {
+// hashFrom feeds the file to h from start on, and all of it to whole.
+func hashFrom(h, whole io.Writer, path string, start int64) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return err
+	if whole == nil {
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			return err
+		}
+	} else {
+		if _, err := io.CopyN(whole, f, start); err != nil {
+			return err
+		}
+		h = io.MultiWriter(h, whole)
 	}
 	_, err = io.Copy(h, f)
 	return err

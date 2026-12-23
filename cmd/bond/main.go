@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+
+	"github.com/patrickbergner/bond/internal/container"
 )
 
 // Version is stamped by build.sh; the default marks an ad-hoc build.
@@ -106,13 +108,41 @@ func dispatch(fn func([]string) error, args []string) int {
 		fmt.Fprintf(os.Stderr, "bond: %v\n", err)
 		return exitUsage
 	default:
-		if rootCtx.Err() != nil {
-			fmt.Fprintf(os.Stderr, "bond: interrupted; nothing was published and the working files were removed (%v)\n", err)
-			return exitFailure
-		}
 		fmt.Fprintf(os.Stderr, "bond: %v\n", err)
 		return exitFailure
 	}
+}
+
+// interruptedError is what a command returns when Ctrl-C or SIGTERM ended it.
+//
+// left says what the run leaves behind, and it is the command's to say. One
+// sentence used to do for all of them: nothing was published and the working
+// files were removed. It was printed after a run that had finished two
+// containers out of three, and after a restore that had put 500 files on disk –
+// at the one moment when somebody wants to know what there is to clean up.
+type interruptedError struct {
+	left  string
+	cause error
+}
+
+func (e *interruptedError) Error() string {
+	if e.cause == nil || errors.Is(e.cause, context.Canceled) {
+		return "interrupted; " + e.left
+	}
+	return fmt.Sprintf("interrupted; %s (%v)", e.left, e.cause)
+}
+
+func (e *interruptedError) Unwrap() error { return e.cause }
+
+// ifInterrupted makes err say what was left behind if the run was interrupted,
+// and otherwise returns it as it is. A container that was finished and could not
+// be moved is an outcome of its own, whenever Ctrl-C came.
+func ifInterrupted(err error, left string) error {
+	var kept *container.KeptError
+	if err == nil || rootCtx.Err() == nil || errors.As(err, &kept) {
+		return err
+	}
+	return &interruptedError{left: left, cause: err}
 }
 
 // usageError marks a mistake in how bond was invoked, as opposed to a failure

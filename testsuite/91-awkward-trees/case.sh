@@ -67,8 +67,9 @@ assert_exists "$CASE_TMP/restored-part/awkward/notes"
 assert_missing "$CASE_TMP/restored-part/awkward/photos"
 assert_missing "$CASE_TMP/restored-part/awkward/empty.txt"
 
-step "a prefix that matches nothing restores nothing, rather than everything"
-bond_ok restore --allow-unencrypted "$CONTAINER" --to "$CASE_TMP/restored-none" --include "awkward/nothing-by-that-name"
+step "a name that matches nothing restores nothing, rather than everything, and is not called a success"
+bond_fail restore --allow-unencrypted "$CONTAINER" --to "$CASE_TMP/restored-none" --include "awkward/nothing-by-that-name"
+expect_err "nothing-by-that-name"
 [ -z "$(find "$CASE_TMP/restored-none" -type f 2>/dev/null)" ] ||
-    fail "an --include prefix that matches nothing restored files anyway"
+    fail "an --include that matches nothing restored files anyway"
 

@@ -3,8 +3,11 @@ package backup
 import (
 	"context"
 	"crypto/rand"
+	"hash"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/patrickbergner/bond/internal/archive"
@@ -92,10 +95,28 @@ func TestVolumesStayUnderTheLimitWhateverTheShardSize(t *testing.T) {
 }
 
 // A key change rewrites part of the first volume. Its checksum file has to
-// follow, or the quick check reports an intact container as damaged.
-func TestRefreshSidecarFollowsAChangeInPlace(t *testing.T) {
+// follow, or the quick check reports an intact container as damaged – and it can
+// only follow a file that it matched before.
+func TestSidecarFollowsAChangeInPlace(t *testing.T) {
 	root, _ := fixture(t)
 	created := createContainer(t, root, settings(t, 0), []container.KeySpec{{Secret: crypto.Passphrase(pass), KDF: fastKDF}})
+
+	sidecar, err := ReadSidecar(created.Path)
+	if err != nil || sidecar == nil || sidecar.Path != created.SidecarPath {
+		t.Fatalf("ReadSidecar = %+v, %v; want the one at %q", sidecar, err, created.SidecarPath)
+	}
+	// The digest comes out of the same reading that proves the payload untouched.
+	hashed := func() hash.Hash {
+		t.Helper()
+		h := sidecar.NewHash()
+		if _, err := container.PayloadDigest([]string{created.Path}, h); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	if !sidecar.Matches(hashed()) {
+		t.Fatal("a fresh container does not match its own checksum file")
+	}
 
 	f, err := os.OpenFile(created.Path, os.O_RDWR, 0)
 	if err != nil {
@@ -105,24 +126,26 @@ func TestRefreshSidecarFollowsAChangeInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if _, err := CheckSidecar(created.Path); err == nil {
+	changed := hashed()
+	if sidecar.Matches(changed) {
 		t.Fatal("the checksum file still matches a file that was changed")
 	}
-
-	sidecar, err := RefreshSidecar(created.Path)
-	if err != nil || sidecar != created.SidecarPath {
-		t.Fatalf("RefreshSidecar = %q, %v; want %q", sidecar, err, created.SidecarPath)
+	if _, err := CheckSidecar(created.Path); err == nil {
+		t.Fatal("CheckSidecar passes a file that was changed")
+	}
+	if err := sidecar.Replace(changed); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := CheckSidecar(created.Path); err != nil {
-		t.Errorf("after the refresh: %v", err)
+		t.Errorf("after the checksum file was replaced: %v", err)
 	}
 
 	// No checksum file, none invented.
 	s := settings(t, 0)
 	s.HashAlgorithm = config.HashNone
 	bare := createContainer(t, root, s, []container.KeySpec{{Secret: crypto.Passphrase(pass), KDF: fastKDF}})
-	if sidecar, err := RefreshSidecar(bare.Path); err != nil || sidecar != "" {
-		t.Errorf("RefreshSidecar on a container without a checksum file = %q, %v", sidecar, err)
+	if sidecar, err := ReadSidecar(bare.Path); err != nil || sidecar != nil {
+		t.Errorf("ReadSidecar on a container without a checksum file = %+v, %v", sidecar, err)
 	}
 }
 
@@ -162,21 +185,77 @@ func TestCancelledBackupLeavesNoPartial(t *testing.T) {
 	}
 }
 
-// Two names are one file where the filesystem folds case and normalizes, and
-// lower-casing is not how it decides.
-func TestFoldNameFollowsTheFilesystemNotToLower(t *testing.T) {
-	same := [][2]string{
-		{"Report.TXT", "report.txt"},
-		{"STRASSE", "straße"},
-		{"ΌΣΟΣ", "όσος"},
-		{"Grüße", "GRÜSSE"}, // precomposed ü against u + combining diaeresis
+// Whether two names are one file is for the filesystem to say, and each one has
+// its own answer: Unicode's rules are not NTFS's. So nothing is asserted about a
+// pair except that foldName and the disk agree about it.
+func TestFoldNameAgreesWithTheFilesystem(t *testing.T) {
+	dir := t.TempDir()
+	oneFile := func(a, b string) bool {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, a), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(filepath.Join(dir, a))
+		_, err := os.Stat(filepath.Join(dir, b))
+		return err == nil
 	}
-	for _, pair := range same {
-		if foldName(pair[0]) != foldName(pair[1]) {
-			t.Errorf("%q and %q fold differently, and are the same name", pair[0], pair[1])
+	if oneFile("probe", "PROBE") != namesCanCollide {
+		t.Skip("the temporary directory is not on the kind of filesystem this system usually has")
+	}
+	for _, pair := range [][2]string{
+		{"Report.TXT", "report.txt"},
+		{"b.txt", "c.txt"},
+		{"Hauptstraße", "Hauptstrasse"},
+		{"Hauptstraße", "HAUPTSTRASSE"},
+		{"STRAẞE", "straße"},
+		{"ΌΣΟΣ", "όσος"},
+		{"ΌΣΟΣ", "όσοσ"},
+		{"Gr\u00fc\u00dfe", "GR\u00dc\u00dfE"},
+		{"Gr\u00fcn", "Gru\u0308n"}, // one ü as one character and as two
+		{"\u212a200", "k200"},       // the Kelvin sign
+		{"\u2126", "\u03c9"},        // the ohm sign and a small omega
+		{"\u0130stanbul", "istanbul"},
+		{"\u01c4", "\u01c6"}, // Ǆ and ǆ
+		{"𐐀", "𐐨"},           // a pair outside the first 65,536 characters
+	} {
+		if want, got := oneFile(pair[0], pair[1]), foldName(pair[0]) == foldName(pair[1]); got != want {
+			t.Errorf("%+q and %+q: one file on this disk is %v, and foldName says %v", pair[0], pair[1], want, got)
 		}
 	}
-	if foldName("a/b.txt") == foldName("a/c.txt") {
-		t.Error("different names fold to the same one")
+}
+
+// The rule for what counts, with the folding of a system that ignores case
+// standing in, so that it is checked everywhere.
+func TestCollisionsAreAboutWhatIsRestored(t *testing.T) {
+	index := []archive.FileInfo{
+		{Path: "src", Kind: archive.KindDir},
+		{Path: "src/Report.txt"},
+		{Path: "src/report.txt"},
+		{Path: "Docs", Kind: archive.KindDir},
+		{Path: "Docs/a.txt"},
+		{Path: "docs", Kind: archive.KindDir},
+		{Path: "docs/b.txt"},
+	}
+	pick := func(names ...string) func(string) bool {
+		return func(p string) bool { return slices.Contains(names, p) }
+	}
+	for _, tc := range []struct {
+		name    string
+		include func(string) bool
+		clash   bool
+	}{
+		{"everything", nil, true},
+		{"one of the pair", pick("src/Report.txt"), false},
+		{"the other one", pick("src/report.txt"), false},
+		{"both", pick("src/Report.txt", "src/report.txt"), true},
+		{"neither", pick("src", "Docs/a.txt"), false},
+		{"files in two directories that become one", pick("Docs/a.txt", "docs/b.txt"), true},
+	} {
+		if err := collisions(index, tc.include, strings.ToLower); (err != nil) != tc.clash {
+			t.Errorf("%s: %v, want a collision: %v", tc.name, err, tc.clash)
+		}
+	}
+	if err := collisions([]archive.FileInfo{{Path: "caf\xe8"}, {Path: "caf\xe9"}}, nil, strings.ToLower); err != nil {
+		t.Errorf("names that are not text are refused one by one, and not as a pair: %v", err)
 	}
 }

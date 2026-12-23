@@ -140,6 +140,26 @@ func TestParseRejects(t *testing.T) {
 			src:  `{"targets":[{"id":"a","sources":[{"path":"/a"}]}],"settings":{"outputPath":"{{TOOLDIR}}/out"}}`,
 			want: "unknown placeholder",
 		},
+		{
+			name: "a filter given twice",
+			src:  `{"targets":[{"id":"a","sources":[{"path":"/a"},{"path":"/b","excludedPaths":["x"],"excludedPaths":["y"]}]}]}`,
+			want: `targets[0]: sources[1]: "excludedPaths" is given twice`,
+		},
+		{
+			name: "a key given twice in another case",
+			src:  `{"targets":[{"id":"a","sources":[{"path":"/a"}]}],"settings":{"recoveryPercent":20,"RecoveryPercent":0}}`,
+			want: `settings: "RecoveryPercent" is given twice`,
+		},
+		{
+			name: "a label no key slot has room for",
+			src:  `{"targets":[{"id":"a","sources":[{"path":"/a"}]}],"settings":{"keySlots":[{"type":"keyfile","path":"/k","label":"` + strings.Repeat("ü", 33) + `"}]}}`,
+			want: "settings: keySlots[0]: the label",
+		},
+		{
+			name: "more key slots than a container holds",
+			src:  `{"targets":[{"id":"a","sources":[{"path":"/a"}]}],"settings":{"keySlots":[` + strings.TrimSuffix(strings.Repeat(`{"type":"keyfile","path":"/k"},`, 32), ",") + `]}}`,
+			want: "33 key slots",
+		},
 	}
 
 	for _, tc := range cases {
@@ -152,6 +172,22 @@ func TestParseRejects(t *testing.T) {
 				t.Errorf("error = %v\nwant it to mention %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// The limits themselves are allowed, and the same key in two objects is not a
+// key given twice.
+func TestParseAcceptsWhatOnlyLooksLikeTooMuch(t *testing.T) {
+	slots := strings.TrimSuffix(strings.Repeat(`{"type":"keyfile","path":"/k","label":"`+strings.Repeat("ü", 32)+`"},`, 31), ",")
+	for name, src := range map[string]string{
+		"full key slots": `{"targets":[{"id":"a","sources":[{"path":"/a"}]}],"settings":{"keySlots":[` + slots + `]}}`,
+		"full key slots without a primary one": `{"targets":[{"id":"a","sources":[{"path":"/a"}],"settings":{"encryptionMethod":"RECIPIENT"}}],
+			"settings":{"keySlots":[` + slots + `,{"type":"recipient","publicKey":"x"}]}}`,
+		"two sources, one filter each": `{"targets":[{"id":"a","sources":[{"path":"/a","excludedPaths":["x"]},{"path":"/b","excludedPaths":["x"]}],"settings":{}}],"settings":{}}`,
+	} {
+		if _, err := Parse([]byte(src)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 

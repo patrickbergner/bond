@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 
 	"github.com/patrickbergner/bond/internal/archive"
 	"github.com/patrickbergner/bond/internal/backup"
@@ -38,8 +41,10 @@ Writes a container's contents back to disk.
 
 options:
       --to <dir>          directory to restore into
-      --include <prefix>  restore only paths starting with this; repeat for several
-      --overwrite         replace files that already exist
+      --include <path>    restore only this file, or this directory and what is
+                          in it, named as "bond list" shows it; repeat for several
+      --overwrite         replace files that already exist, each one once its new
+                          content is complete
   -v, --verbose           name every file as it is written
 %s
 `, keyFlagHelp)
@@ -53,6 +58,10 @@ options:
 	}
 	if dest == "" {
 		return badUsage("name a destination with --to")
+	}
+	picked, err := newSelection(includes, runtime.GOOS == "windows")
+	if err != nil {
+		return err
 	}
 
 	r, err := openContainer(operands[0], &keys)
@@ -72,16 +81,15 @@ options:
 		defer tool.Close()
 	}
 
-	var include func(string) bool
-	if len(includes) > 0 {
-		prefixes := []string(includes)
-		include = func(p string) bool {
-			for _, prefix := range prefixes {
-				if p == prefix || strings.HasPrefix(p, strings.TrimSuffix(prefix, "/")+"/") {
-					return true
-				}
-			}
-			return false
+	// With the file index it is known beforehand that there is nothing of some
+	// name in here, and then nothing is written at all: what was asked for is not
+	// what would come back.
+	if m.IndexStored && len(includes) > 0 {
+		for _, f := range m.Index {
+			picked.matches(f.Path)
+		}
+		if err := picked.unmatched("nothing was restored"); err != nil {
+			return err
 		}
 	}
 
@@ -93,7 +101,7 @@ options:
 	progress := ui.NewProgress(os.Stderr)
 	result, err := backup.Restore(rootCtx, r, backup.RestoreOptions{
 		Dest:      dest,
-		Include:   include,
+		Include:   picked.filter(),
 		Overwrite: overwrite,
 		Tool:      tool,
 		OnEntry: func(fi archive.FileInfo) {
@@ -112,15 +120,31 @@ options:
 	if err != nil && result == nil {
 		return err
 	}
+	if err == nil {
+		err = picked.unmatched("the rest was restored")
+	}
+	if err != nil && rootCtx.Err() != nil {
+		left := "nothing had been restored yet"
+		if n := result.Stats.Files; n > 0 {
+			left = fmt.Sprintf("%s restored to %s until then %s complete, and the others are missing",
+				ui.Items(n, "file", "files"), dest, ui.Plural(n, "is", "are"))
+		}
+		err = ifInterrupted(err, left)
+	}
 
 	// The summary is printed even when the restore failed, because what did
 	// land on disk is worth knowing. The first word must not say otherwise:
 	// "restored 40,000 files" above an error about digests that do not match is
 	// the sentence someone remembers and the error the one they scroll past.
 	status := "restored"
+	var cut *interruptedError
 	switch {
 	case errors.Is(err, backup.ErrIncompleteRestore):
 		status = "incomplete"
+	case errors.As(err, &cut):
+		status = "interrupted"
+	case errors.Is(err, errNothingMatched):
+		// What there was to restore was restored.
 	case err != nil:
 		status = "FAILED"
 	}
@@ -142,6 +166,75 @@ options:
 		fmt.Printf("            the container itself is still damaged – run: bond repair %s\n", operands[0])
 	}
 	return err
+}
+
+// selection is what --include picks out of a container.
+type selection struct {
+	asked []string // as typed
+	names []string // brought to the form names in a container have
+	found []bool
+}
+
+var errNothingMatched = errors.New("nothing in this container matches")
+
+// newSelection reads the arguments of --include. They are paths inside a
+// container, which are relative and separated by '/' on every system; typed on
+// Windows they come with backslashes, and off "bond list" sometimes with a slash
+// too many.
+func newSelection(includes []string, windows bool) (*selection, error) {
+	s := &selection{asked: includes, found: make([]bool, len(includes))}
+	for _, text := range includes {
+		name := text
+		if windows {
+			name = strings.ReplaceAll(name, `\`, "/")
+		}
+		name = strings.Trim(strings.TrimPrefix(name, "./"), "/")
+		if name == "" || name == "." {
+			return nil, badUsage("--include %q names nothing; it takes a path as \"bond list\" shows it, and to restore everything it is left out", text)
+		}
+		s.names = append(s.names, norm.NFC.String(name))
+	}
+	return s, nil
+}
+
+// matches reports whether a path was asked for, and remembers by which argument.
+// Names are compared however their accented letters are composed, as the filters
+// in the control file do.
+func (s *selection) matches(path string) bool {
+	path = norm.NFC.String(path)
+	hit := false
+	for i, name := range s.names {
+		if path == name || strings.HasPrefix(path, name+"/") {
+			s.found[i] = true
+			hit = true
+		}
+	}
+	return hit
+}
+
+// filter is nil when nothing was picked, which means everything.
+func (s *selection) filter() func(string) bool {
+	if len(s.names) == 0 {
+		return nil
+	}
+	return s.matches
+}
+
+// unmatched is the error for arguments that matched nothing. A restore that
+// brought back none of what it was asked for used to end in "restored 0 files"
+// and exit code 0, which a script reads as "done".
+func (s *selection) unmatched(state string) error {
+	var missed []string
+	for i, found := range s.found {
+		if !found {
+			missed = append(missed, fmt.Sprintf("%q", s.asked[i]))
+		}
+	}
+	if len(missed) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%w --include %s; %s. \"bond list\" shows the names in it, and upper and lower case count",
+		errNothingMatched, strings.Join(missed, ", "), state)
 }
 
 // matches agrees the verb with its count: "1 file matches", "2 files match".
@@ -237,7 +330,7 @@ func openContainer(path string, keys *keyFlags) (*container.Reader, error) {
 	if err != nil {
 		return nil, err
 	}
-	secrets, err := keys.unlockersFor(r.Slots())
+	secrets, err := keys.unlockersFor(r.AllSlots())
 	if err != nil {
 		r.Close()
 		return nil, err
@@ -256,5 +349,16 @@ func openContainer(path string, keys *keyFlags) (*container.Reader, error) {
 		return nil, err
 	}
 	reportProvenance(r, keys)
+	keys.reportEncoding(r)
 	return r, nil
+}
+
+// reportEncoding says so when a container opened with the bytes of a passphrase
+// file and not with the text in it. It opens today, with this file. Without the
+// file nobody will be able to type what it takes.
+func (k *keyFlags) reportEncoding(r *container.Reader) {
+	if k.asReadAt > 0 && r.OpenedSecret() == k.asReadAt {
+		fmt.Fprintln(os.Stderr, "warning: this container was made with the passphrase file's bytes as they are, byte order mark included, "+
+			"so typing the passphrase will not open it; \"bond keys rotate-passphrase\" gives it one that can be typed")
+	}
 }

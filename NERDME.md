@@ -84,7 +84,7 @@ that stays quiet is a region that never gets healed.
 | Offset | Size | Field |
 |---:|---:|---|
 | 0 | 8 | Magic `42 4F 4E 44 00 0D 1A 0A` – `BOND\0\r\x1a\n` |
-| 8 | 2 | Major version (1) |
+| 8 | 2 | Major version (2) |
 | 10 | 2 | Minor version (0) |
 | 12 | 4 | Header size (4096) |
 | 16 | 8 | Flags – bit 0: the master key is stored in this container |
@@ -154,7 +154,15 @@ Two details force this ordering rather than a fallback at the point of failure:
 - A flip in the **container UUID** or the **nonce prefix** derails the key derivation itself. The slot unwrap fails
   first, and it fails looking exactly like a wrong passphrase.
 - A flip in the **volume count** sends a reader hunting for `backup.bond.002` and `.003` that were never written, so
-  it fails at open, before any key exists.
+  it fails at open, before any key exists. The other way round it makes 1 out of 3, 5 or 9, and a reader that believes
+  it opens the first volume as the whole container. So the copies that say "several files" are tried first, whichever
+  position they are in: the other files carry headers that bear such a claim out or contradict it, and nothing bears
+  out a claim to be alone. Once a header has authenticated, its count is held against the number of files opened.
+
+The same caution applies one step earlier, in deciding which kinds of key a container takes. That is read from the
+slot tables, which nothing has authenticated yet, so it is read from **both**: a flipped bit in a slot's type, or in the
+slot count, leaves the first table readable and wrong, and a tool that went by it alone turned the right key away with
+the intact table 64 KiB further on.
 
 When a spare copy carries the day the reader records it, and `bond verify`, `bond inspect` and `bond repair` print it.
 The container opened, but it did so on its last copy of something, and the next flip is the one that loses it –
@@ -248,7 +256,7 @@ Each record:
 | 76 | 4 | Wrapped length (48) |
 | 80 | 32 | Key commitment |
 | 112 | 48 | The sealed master key |
-| 160 | 2 + n | Label length and UTF-8 label |
+| 160 | 2 + n | Label length and UTF-8 label (at most 64 bytes) |
 | … | 4 + m | Key-exchange length and bytes – recipient slots only, otherwise 0 |
 
 Both 64 KiB tables are authenticated as the exact bytes read, including unused padding. Before Argon2 runs, a reader
@@ -303,6 +311,12 @@ Bytes that are not valid UTF-8 pass through unchanged.
 A new passphrase must have at least twelve characters. That is a rule of the tool where a passphrase is chosen, not
 of the format: a container opens with whatever it was written with.
 
+**A passphrase from a file, or from a pipe, is the text on its first line**, without the line ending. Windows PowerShell
+writes UTF-16 when output is redirected with `>`, and some editors put a byte order mark in front of UTF-8; both are
+recognized by their mark and decoded. Up to version 2.4.0 the bytes were hashed as they stood, mark and all, which made
+a passphrase nobody can type. A container made that way still opens with its file: the bytes are offered as a second
+secret after the text, and when it is they that open it, `bond` says so. New slots are only ever made from the text.
+
 ### Recipient slots and the printed recovery key
 
 A recipient slot is the one way into a container that needs no secret at backup time. Only the public key sits on the
@@ -315,6 +329,22 @@ The exchange is hybrid, and both halves matter:
 ephemeral X25519 ─── ECDH ──→ shared secret 1 ─┐
 recipient ML-KEM-1024 ─ encapsulate → secret 2 ─┴─ HKDF(… ‖ ephemeral pub ‖ ciphertext ‖ recipient pub) → KEK
 ```
+
+In full, with `seed` the 32 bytes behind the printed recovery key:
+
+```
+xPrivate  = HKDF-SHA512(seed, no salt, "bond/v1/recipient-x25519", 32)     an X25519 private key
+mPrivate  = HKDF-SHA512(seed, no salt, "bond/v1/recipient-mlkem", 64)      the ML-KEM-1024 seed d ‖ z of FIPS 203
+public    = X25519 public key (32) ‖ ML-KEM-1024 encapsulation key (1568)
+
+exchange  = ephemeral X25519 public key (32) ‖ ML-KEM-1024 ciphertext (1568)     stored in the slot
+secret 1  = X25519(ephemeral private, recipient X25519 public) = X25519(xPrivate, ephemeral public)
+secret 2  = the shared secret ML-KEM-1024 encapsulates, and decapsulates with mPrivate
+KEK       = HKDF-SHA512(T(secret 1, secret 2, exchange, public), salt of the slot, "bond/v2/recipient-kek", 32)
+```
+
+The two labels that turn a seed into keys still say `v1`: they came with format 1.0, and a card printed then has to go
+on opening what is written now.
 
 X25519 protects the container against everything known today; ML-KEM-1024 protects it against a quantum computer that
 does not exist yet but that a backup written now may well outlive. Combining both means the result is no weaker than
@@ -331,9 +361,13 @@ BOND-R1-JJMCG-N80K4-YYQ9M-8WCQ6-FYTW8-9MDKS-2T7G5-7YQ4G-KBPDS-PWF57-HXWM0
 ```
 
 The encoding is built for someone typing it back years later, from paper, possibly not the person who wrote it.
-Crockford's base32 alphabet omits I, L, O and U; the decoder accepts those anyway and maps them to 1, 1 and 0; case
-and hyphens are ignored wherever they fall; and a two-byte checksum catches what is left, so a mistyped key says so
-instead of quietly failing to open the backup.
+Crockford's base32 alphabet omits I, L, O and U; the decoder accepts the first three anyway and maps them to 1, 1 and
+0; case and hyphens are ignored wherever they fall; and a two-byte checksum catches what is left, so a mistyped key says
+so instead of quietly failing to open the backup.
+
+After the prefix come 55 characters of five bits each, most significant bit first, over the alphabet
+`0123456789ABCDEFGHJKMNPQRSTVWXYZ`. They are the seed, the checksum, which is the first two bytes of
+`SHA-256("BOND-RECOVERY-V1" ‖ seed)`, and three spare bits that have to be zero.
 
 ### Writer signatures
 
@@ -358,7 +392,15 @@ signature = Ed25519(message) ‖ ML-DSA-65(message, context "BOND-WRITER-V2")
 The header MAC is computed afterwards, over the signature. The message covers everything else in the header: the
 scheme and fingerprint, the container UUID, the key commitment, the volume's place in its set, its payload digest
 (offset 244), and the manifest digest – which through the manifest covers the stream digest and the file index. A
-reader that has unlocked the container has therefore checked, under the signature, everything it restores.
+reader that has unlocked the container and read it to its end has therefore checked, under the signature, everything it
+restores.
+
+"To its end" is part of that sentence. A shard's tag proves only that somebody with the master key sealed it, and every
+key slot hands the master key out: whoever can open a container can seal other contents into it, under tags that hold
+and a header its writer signed. So every reading of the stream – a restore as much as a rekey – hashes it and compares
+the result with `streamSha256` when it is done. The files are on disk by then, which cannot be helped in one pass; the
+restore fails and says why. With a file index the digest of each file has shown it already. Without one this comparison
+is the only thing that does.
 
 Both halves have to verify. Ed25519 holds against what is known today and ML-DSA against a quantum computer. ML-DSA-65
 rather than -87 because its signature fits the header's reserved area; its category 3 against ML-KEM-1024's category
@@ -375,7 +417,9 @@ The payload digest makes one more check possible: **with nothing but the writer'
 --expect-writer` confirms every volume's signature, hashes every payload slice against its signed digest, and checks
 the manifest copies against theirs. That is the whole container except the slot tables, proved unchanged since it
 was written by a job that holds no decryption key – which a checksum file beside the container, being as easy to
-replace as the container, cannot do.
+replace as the container, cannot do. The slot tables are looked at as far as that goes without a key: both have to be
+readable, and identical, as every finished key change leaves them. A container that has lost both is exactly what its
+writer signed and can be opened by nobody, and "OK" would be the wrong word for it.
 
 The writer key opens nothing. A machine holding one can vouch for what it writes and still cannot read it. What
 changes is that a compromised machine can now sign forgeries; but a compromised writer could always write whatever
@@ -399,8 +443,14 @@ generation counter, and a key change replaces them one after the other:
 
 At every instant one authentic table is on disk. A crash before step 4 completes leaves the previous table as the
 highest authentic generation; a crash between steps 4 and 5 leaves the new one current and the previous one still
-present, which running the command again clears. If only one authentic copy exists to begin with, the damaged peer
-is the one written first. Total I/O for a key change on a terabyte container: 128 KiB.
+present. If only one authentic copy exists to begin with, the damaged peer is the one written first. Total I/O for a
+key change on a terabyte container: 128 KiB.
+
+The second of those states is not damage – both tables authenticate – and it matters more than most damage: a key that
+was being removed still opens the container. A reader that finds two authentic tables of different generations
+therefore reports it, naming the slots only the older one has, and `bond verify` fails. The newer table is the current
+one even when the key came out of the older: `bond repair`, or any further key change, writes that table to both places
+and finishes the job.
 
 Step 5 is what makes `bond keys remove` and `rotate-passphrase` mean what they say. Readers try every table that
 parses, newest first, because a flipped bit can leave the newer one structurally perfect and merely unauthentic.
@@ -417,8 +467,13 @@ it starts. The distinction is worth insisting on: a passphrase that may have bee
 `bond keys rotate-passphrase` in milliseconds, and rekeying is for when the master key itself may be exposed, which in
 practice means a restore happened on a machine that is no longer trusted.
 
+`rotate-passphrase` replaces the slot the container was opened with. With several passphrases in a container "the
+passphrase slot" is not one thing: opened with another kind of key, the command has to be told which.
+
 `bond keys add|remove|rotate-passphrase` check the claim rather than making it: the payload region is hashed before
-and after, and a mismatch is reported as a bug rather than shrugged off.
+and after, and a mismatch is reported as a bug rather than shrugged off. The same two readings settle the first volume's
+checksum file. It is rewritten only if the file matched it before the change – a checksum taken anew from a damaged
+container vouches for the damage, and the one check that needs no key would pass it for good.
 
 ## 6. Payload shards and recovery data
 
@@ -453,7 +508,8 @@ there to 4 GiB and 1.6% above – where rounding up to a power of two would cost
 The header field at offset 56 is the padded length, because the shard layout follows from it and a header is read
 without a key. The exact length lives in the manifest, which is sealed. A reader hands on the first `streamLength`
 bytes, and still reads and authenticates the shards that hold only padding: a restore that skipped them would be a
-restore from a container nobody looked at to the end. Padding that is not zeros is refused.
+restore from a container nobody looked at to the end. Padding that is not zeros is refused, by `bond verify` as by a
+restore.
 
 The manifest is padded the same way, inside its seal ([§8](#8-manifest)), since its size follows the number of files
 and the length of their names.
@@ -533,6 +589,10 @@ The repaired set is written under staging names beside its destination and moved
 publication a backup uses, after step 5 and not before. A repair that fails or is interrupted removes what it staged,
 so a file called `backup.repaired.bond` is always a container that passed.
 
+The staging name is the destination's plus `.partial`, and whatever has that name is deleted first – which after a crash
+can be the very container that is to be repaired. A repair or a rekey whose staging name is one of the files it reads is
+refused before it writes anything.
+
 **The read path does the same thing in memory.** A restore, or a rekey, that meets a shard which does not
 authenticate reads the rest of that stripe, authenticates every shard of it, reconstructs, and hands on the rebuilt
 shard only if it opens under its own tag. Nothing is written back; the reader counts what it rebuilt and the command
@@ -572,14 +632,22 @@ reader that never has to stitch a shard together across two of them.
 are. `bond restore backup.bond.003` finds the rest – which matters, because the file to hand during a recovery is
 rarely the first one.
 
-A fully missing mirror is reported as degraded metadata on the first, middle or last volume and `bond repair` restores
-it. A partial mirror is truncation, not a legacy layout. Strict writer readback requires both authenticated copies on
-every newly written volume before and after publication.
+A missing mirror is reported as degraded metadata on the first, middle or last volume and `bond repair` restores it,
+whether all of it is gone or one byte. The end of a file is where a transfer that stopped early leaves its mark, and what
+stands there is a second copy of something each time: the mirrored header, and in the last volume the second manifest
+before it. A file that reaches to the end of the first manifest copy has lost no data. One that ends before that is
+refused as cut short. Strict writer readback requires both authenticated copies on every newly written volume before and
+after publication.
 
 Three things are checked before a split container is trusted, in increasing order of strength: the volumes must be
 numbered as they claim; they must all carry the same container UUID, since two containers of the same shape otherwise
 have interchangeable-looking files; and once a key is available, **every volume's header MAC is verified**, not only
 the first. Without that last check a foreign volume passes as one of the set and is only caught later, shard by shard.
+
+`bond verify --quick` has no key and finds the volumes by name, and a name cannot say that something is missing after the
+last one. Once every file has matched its checksum, the headers are therefore asked how many files there should be, which
+of them each one is, and whether they belong to one container. The two header copies in each file have to be the same: if
+one of them is damaged and the checksum fits all the same, the damage is older than the checksum.
 
 `maxVolumeBytes` bounds the payload in a volume, with a 4 MiB allowance held back for the mirrored header each volume
 carries and the manifest the last one adds. A file index of a million files can exceed that allowance, in which case
@@ -588,7 +656,9 @@ the last volume is a little larger than asked for – better than refusing to fi
 Because a boundary never falls inside a shard, a shard larger than that budget would be a volume larger than the
 limit: a writer with one shard in hand and an empty volume has nowhere else to put it. The shard size is therefore
 cut to the largest multiple of 4096 that fits, a parity shard's extra tag included, before the first byte is written.
-`shardBytes` was already a maximum ([§6](#6-payload-shards-and-recovery-data)); this is one more thing it yields to.
+`shardBytes` was already a maximum ([§6](#6-payload-shards-and-recovery-data)); this is one more thing it yields to. A
+rekey under a new limit cuts the shards again: the stream is sealed anew anyway, and the old size was made for the old
+volumes.
 
 **The tail offset is a position inside the last volume**, not in the container as a whole, and every volume's header
 records the same value. A reader that insisted it point past the whole 132 KiB head – which only volume 1 has – refused
@@ -596,13 +666,17 @@ every header copy of every volume in a set whose last file held less than 128 Ki
 shape: it is what a short final shard landing alone in its own volume looks like. The container was written, reported
 as written, and could then be opened by nothing.
 
-Publication is no-clobber and uses atomic no-replace moves on one filesystem. The destination namespace (base,
-numbered volumes and checksum sidecars) must be empty before writing begins and is checked again at commit time.
+Publication is no-clobber and uses atomic no-replace moves on one filesystem. Whether such a move works is found out
+before any work is done, by making one: an empty file goes from `workPath` to `outputPath`. Comparing device numbers is
+not the same question – two bind mounts of one disk, which is what two volumes of a Docker container usually are, have
+the same number and refuse a rename between them. The destination namespace (base, numbered volumes and checksum
+sidecars) must be empty before writing begins and is checked again at commit time.
 Volumes `.002` and later move first, the destination directory is synced, and `.001` moves last as the commit point,
-followed by another directory sync. A reported failure triggers reverse rollback where possible. A process crash can
-leave non-leading orphan volumes, which do not form a valid set and require explicit operator cleanup; BOND never
-deletes or replaces an existing backup set automatically. The refusal names every file occupying the namespace, because
-"something is in the way" is not something an operator can act on. Sidecars use exclusive creation; the one that
+followed by another directory sync. A reported failure triggers reverse rollback where possible, and the container, which
+is finished and has passed its readback by then, stays where it was assembled; the error says where that is. A process
+crash can leave non-leading orphan volumes, which do not form a valid set and require explicit operator cleanup; BOND
+never deletes or replaces an existing backup set automatically. The refusal names every file occupying the namespace,
+because "something is in the way" is not something an operator can act on. Sidecars use exclusive creation; the one that
 belongs to the first volume is rewritten when a key change alters that file.
 
 What counts as the namespace is the same rule `VolumeFiles` uses to discover a set, not "ends in three digits":
@@ -631,6 +705,11 @@ Entry names are computed by BOND, per target:
 Two sources that would collide, or one nested inside another, are refused before anything is written. BOND does not
 record where a source lived on disk anywhere in the container – only the archive-relative names above, which is all a
 restore into a directory of your choosing needs.
+
+A source must not contain the directories the backup writes to. With the output directory inside, every run would store
+the containers of all the runs before it, and grow with each. Such a target is refused, by name before anything is read
+and by identity during the walk, for the links a name does not show – unless its filters keep the walk out of there. It
+is not narrowed down silently: the directory may hold other things than containers.
 
 A POSIX-style path on Windows – `/data/tools` – names no volume and binds to whatever drive happens to be current.
 BOND refuses it. Backing up `C:\data` because a control file said `/data` is exactly the quiet wrong answer a backup
@@ -663,6 +742,29 @@ points and other filesystem redirections below that destination retain normal op
 operator's responsibility. Restore into a new or suitably prepared directory when following existing redirections is
 not desired. The archive itself cannot introduce a new redirection because every link entry is rejected.
 
+Two names can be one file on Windows and macOS. A restore of both is refused before anything is written, going by the
+file index and by the rule of the system it runs on. The two rules differ. NTFS puts each UTF-16 unit through a table of
+upper-case letters, so `Report.txt` and `report.txt` are one file there while `Straße` and `Strasse` are two, as are the
+two spellings Unicode has for an umlaut. APFS folds case the way Unicode defines it and normalizes, so to it both of
+those pairs are one name. Only entries that are going to be restored count, which is what makes `--include` a way out.
+
+### What a restore leaves on disk
+
+**A file under its real name is whole.** One that could not be finished – a damaged shard, a full disk, Ctrl-C – is
+removed. With `--overwrite` the new content is written beside the old file, as `.bond-restore-…` in the same directory,
+and takes its name when it is complete; until then the old file is untouched. A file is therefore replaced and not
+written over: a symlink in its place becomes a file, and another hard link to the old one keeps the old content.
+
+**Permissions are the nine bits that were recorded**, 0000 included, and the sticky bit of a directory. Setuid and setgid
+are not restored: they lend out the rights of an owner, and owners are not restored either. Windows has no such bits, and
+what is recorded there is 0644 for a file and 0755 for a directory, or 0444 and 0555 for a read-only one. Up to version
+2.4.0 it was 0666 and 0777, as Go reports them, and a restore of such a container on Linux or macOS gives exactly that.
+
+**A directory is never more open than it was recorded**, not even for a moment. It is created with its recorded
+permissions plus read, write and search for its owner, who has to fill it, and gets them exactly, with its modification
+time, at the end. That holds for the parents of a file picked with `--include` as well. A restore that fails leaves the
+owner those rights, so that the next attempt can go on or the directory be deleted.
+
 At backup time `followSymlinks` defaults to true. A link target is materialized as an ordinary file or directory tree
 at the link's archive path, even when the target is outside the lexical source root. Directory identity is tracked only
 along the current recursion ancestry: a loop edge is omitted with a warning, while repeated non-cyclic aliases are
@@ -677,12 +779,23 @@ What resolves to neither a file nor a directory is not archived: named pipes, so
 with a warning and counted, and recognised before anything is opened, since opening a FIFO for reading blocks until
 something writes to it.
 
+A file that cannot be read stops the backup, or with `--ignore-errors` is reported, left out, and fails the run at its
+end. That goes for one that has vanished since the directory was listed, and for one that opens and gives an error for
+its contents, such as a store another program has locked. If the error comes later in the file, its entry has begun and
+its size is promised; what could not be read is stored as zeros, and reported in the same way. A file that shrinks,
+grows, or is written to while it is read is stored as it was read, with a warning. The last of these shows only in the
+file's modification time, so it is noticed as far as the filesystem keeps that current.
+
 A name is stored as the bytes it has, whether or not they are text. The tar stream keeps them as they are; the file
 index is JSON, which writes U+FFFD in place of a byte that is not valid UTF-8, so an index entry for such a name
 carries it a second time as `pathBytes` (base64) and a reader goes by that. A name that is valid UTF-8 has no
 `pathBytes`. Without it the index and the archive would name the entry differently, and a restore that checks one
 against the other would stop there. Restoring such a name needs a system where names are bytes, which is Linux; on
 Windows and macOS the entry is refused by name.
+
+Filters compare names in Unicode normalization form C, and so does `--include`. An umlaut can be one character or a
+letter followed by a mark; the two look alike everywhere, and a rule typed in one spelling has to find the file named in
+the other.
 
 ## 8. Manifest
 
@@ -694,8 +807,8 @@ that the total length is exactly that and that the padding is empty.
 
 It holds the compression settings, the exact stream length (`streamLength`), the padded one (`paddedLength`, which
 must equal the header's and `padme(streamLength)`), the stream's SHA-256, the shard geometry, and the **file
-index**: path (and `pathBytes` for a name that is not UTF-8, [§7](#7-the-archive-namespace)), kind, size, mode,
-mtime and SHA-256 for every entry.
+index**: path (and `pathBytes` for a name that is not UTF-8, [§7](#7-the-archive-namespace)), kind, size, mode
+([§7](#what-a-restore-leaves-on-disk)), mtime and SHA-256 for every entry.
 
 The p7e sketch deliberately kept names out of the manifest. That reasoning does not survive contact with the key
 model: the manifest is sealed with a key derived from the same master key as the payload, so a name in the manifest is
@@ -742,9 +855,15 @@ caught is the right outcome, because that is the damage `recoveryPercent` exists
 parity off deliberately; what parity then recovers is [§6](#6-payload-shards-and-recovery-data)'s business and has its
 own tests.
 
-The same file also proves two things a sweep cannot: every truncation of a container is refused (no prefix of a
-container ever reads as a whole one), and two shards swapped within the payload are refused even though both are
-individually authentic – which is what the shard index in the associated data is for.
+The same file also proves two things a sweep cannot. No prefix of a container ever reads as a whole one: cut anywhere
+before the end of its first manifest copy it is refused, and cut after that, where only spare copies are lost, it opens,
+gives back every byte, and reports what is missing. And two shards swapped within the payload are refused even though
+both are individually authentic – which is what the shard index in the associated data is for.
+
+Two more sweeps ask the question the way the command line does, where the kinds of key and the number of files are
+decided before anything is authenticated: every bit of a slot table's header and record, in either table
+(`TestNoSingleBitInASlotTableHidesTheKey`), and every bit of the volume count, for sets of one, two, three and five
+(`TestNoSingleBitInTheVolumeCountLosesTheSet`). Each flip has to open and be reported.
 
 ### The corruption matrix
 
@@ -768,9 +887,13 @@ Named cases, each its own test:
 | Both key-slot tables | Refused |
 | One manifest copy | Opens from the other, and is reported; `repair` writes both back |
 | One volume's header, in a split set | Opens from that volume's mirror; `repair` writes both back |
-| A truncated volume | Refused |
+| A volume cut short in its payload, or in the first manifest copy | Refused |
+| A file that lost its last bytes, up to the whole mirror and second manifest copy | Opens, and is reported; `repair` writes the end of the file again |
+| The last volumes of a set missing | Refused; `verify --quick` names them |
 | A volume from a different container | Refused at open, on the container UUID |
 | A volume with a forged header | Refused at unlock; every volume's MAC is checked |
+| A key change cut short between its two writes | Opens with the keys of either table, and is reported; `repair` or another key change finishes it |
+| Contents replaced by somebody who holds a key | Refused once the stream has been read to its end; `--expect-writer` rests on that |
 | Wrong passphrase or key file | Refused before any payload is read |
 
 ### Fuzzing
@@ -887,9 +1010,17 @@ length as a 4-byte integer.
    `KEK = Argon2id(passphrase, salt, passes, memoryKiB, lanes, 32)`. For a key file (type 2),
    `KEK = HKDF-SHA512(keyfile bytes, salt, "bond/v2/keyfile-kek", 32)`.
 
+   For a printed recovery key and a recipient slot (type 4), first turn the 55 characters after `BOND-R1-` back into the
+   32-byte seed, and the seed into its X25519 and ML-KEM-1024 private keys, as laid out in
+   [§4](#recipient-slots-and-the-printed-recovery-key). The slot's key exchange stands behind its label: a 2-byte label
+   length at offset 160, the label, a 4-byte length, and 1600 bytes, of which the first 32 are the ephemeral X25519
+   public key and the rest is the ML-KEM ciphertext. The two shared secrets, the exchange and the recipient's own public
+   key give the `KEK` in the last line there.
+
    Then `K_enc = HKDF-SHA512(KEK, no salt, "bond/v2/slot-enc", 32)` and `K_com` likewise with `"bond/v2/slot-com"`.
    The associated data is `T("BOND-SLOT-V2", containerUUID, slotUUID, slotType as one byte, salt, params)`, where
-   `params` is the twelve parameter bytes at offset 64 for a passphrase slot and empty for a key file. If
+   `params` is the twelve parameter bytes at offset 64 for a passphrase slot, the 1600 bytes of the key exchange for a
+   recipient slot, and empty for a key file. If
    `HMAC-SHA256(K_com, T(nonce, aad))` is not the commitment, this is not the slot for this secret: go on to the
    next. Otherwise open the wrapped key with XChaCha20-Poly1305 under `K_enc`, the nonce and `aad`.
 
@@ -926,17 +1057,18 @@ length as a 4-byte integer.
    ML-DSA-65 with context `"BOND-WRITER-V2"`. Then SHA-256 of the volume's payload slice – from 135168 in the first
    volume, 4096 in the others, for the length at offset 168 – is the 32 bytes at 244. This step needs no key.
 
-**This procedure exists as a program.** [tools/handread](tools/handread/main.go) is these eight steps in about five
+**This procedure exists as a program.** [tools/handread](tools/handread/main.go) is these eight steps in about six
 hundred lines of Go, written from this section and sharing no code with the rest of the repository: it imports
-nothing of BOND's, and its only dependencies are Argon2id, XChaCha20-Poly1305, Unicode normalization, Ed25519 and
-ML-DSA. Its tests
-run it against a frozen container and against containers the current writer produces, with and without recovery
-data, in one file and split. A constant that changed in the format without changing here would pass every other
-test in the repository and fail that one, which is the reason it is kept separate.
+nothing of BOND's, and its only dependencies are Argon2id, XChaCha20-Poly1305, Unicode normalization, X25519, ML-KEM,
+Ed25519 and ML-DSA. Its tests run it against a frozen container and against containers the current writer produces, with
+and without recovery data, in one file and split, opened by passphrase, key file and recovery card. A constant that
+changed in the format without changing here would pass every other test in the repository and fail that one, which is the
+reason it is kept separate.
 
 ```
 go run ./tools/handread -passphrase-file pass.txt -o stream.xz backup.bond
 go run ./tools/handread -keyfile usb.key backup.bond.001 backup.bond.002 | xz -d | tar -xf -
+go run ./tools/handread -recovery-key-file card.txt -o stream.xz backup.bond
 go run ./tools/handread -expect-writer writer.key.pub -passphrase-file pass.txt -o stream.xz backup.bond
 ```
 
@@ -954,7 +1086,7 @@ through for nothing.
 | Backup, `compressionLevel: 9` | 6.11 s | 22 MiB/s |
 | `verify --quick` (SHA-384, no key) | 0.23 s | 505 MiB/s |
 | `verify` (every AEAD tag + stream digest) | 0.19 s | 611 MiB/s |
-| Restore (xz decode, AEAD, tar, per-file SHA-256) | 0.44 s | 307 MiB/s |
+| Restore (xz decode, AEAD, stream and per-file SHA-256, tar) | 0.43 s | 312 MiB/s |
 
 **Compression is the wall clock, by a mile.** At level 5 it is 94% of the time a backup takes. Everything BOND itself
 does – tar, XChaCha20-Poly1305, Reed-Solomon, SHA-256 of the stream, SHA-384 of the file – is the remaining 6%, and

@@ -85,7 +85,7 @@ var ErrKDFPolicy = errors.New("argon2 parameters exceed the local safety policy"
 // slot record can demand – the memory ceiling is the one that matters, because
 // a four-byte lie about MemoryKiB is otherwise a request for petabytes.
 // MaxDerivations bounds how many times that cost can be paid, because a table
-// may declare up to maxSlots slots and each is tried against every secret
+// may declare up to format.MaxSlots slots and each is tried against every secret
 // offered.
 //
 // There is deliberately no cumulative *work* ceiling. Any such number is either

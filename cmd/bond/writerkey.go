@@ -103,12 +103,9 @@ func writeWriterKey(path string) error {
 	secret := "# BOND writer key – secret. It signs backups and opens none.\n" +
 		"# Keep it on the machine that writes them; anyone holding it can sign containers in its name.\n" +
 		encodeWriterSecret(seed) + "\n"
-	if err := writeSecret(path, []byte(secret), 0o600); err != nil {
-		return err
-	}
 	public := "# BOND writer key – public. Give it to \"bond restore --expect-writer\".\n" +
 		encodeWriterPublic(w.Public()) + "\n"
-	if err := writeSecret(path+".pub", []byte(public), 0o644); err != nil {
+	if err := writePair(path, []byte(secret), path+".pub", []byte(public)); err != nil {
 		return err
 	}
 

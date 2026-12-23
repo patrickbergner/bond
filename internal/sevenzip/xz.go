@@ -59,12 +59,15 @@ var quiet = []string{"-bso0", "-bsp0", "-bse2"}
 //
 // This is the compression half of the backup pipeline: a tar stream goes in,
 // an xz stream comes out, and nothing touches the disk on the way.
+//
+// An error of dst comes back as it is. 7-Zip sits between the two ends of the
+// pipe, and to it a full disk at the far end is only a pipe that broke.
 func (t *Tool) XZWriter(ctx context.Context, dst io.Writer, opts Options) (io.WriteCloser, error) {
 	args := append([]string{"a", "bond.xz", "-txz", "-si", "-so"}, opts.args()...)
 	cmd := t.Command(ctx, append(args, quiet...)...)
-	cmd.Stdout = dst
 
-	w := &xzPipe{cmd: cmd}
+	w := &xzPipe{cmd: cmd, dst: &watchedWriter{w: dst}}
+	cmd.Stdout = w.dst
 	cmd.Stderr = &w.stderr
 
 	stdin, err := cmd.StdinPipe()
@@ -81,6 +84,7 @@ func (t *Tool) XZWriter(ctx context.Context, dst io.Writer, opts Options) (io.Wr
 
 type xzPipe struct {
 	cmd    *exec.Cmd
+	dst    *watchedWriter
 	stdin  io.WriteCloser
 	stderr bytes.Buffer
 
@@ -113,16 +117,56 @@ func (w *xzPipe) Close() error {
 func (w *xzPipe) wait() error {
 	w.once.Do(func() {
 		err := w.cmd.Wait()
-		if err != nil {
+		switch {
+		case w.dst.err != nil:
+			w.err = w.dst.err
+		case err != nil:
 			w.err = commandError("compressing", err, w.stderr.Bytes())
 		}
 	})
 	return w.err
 }
 
+// watchedWriter and watchedReader remember the first error of the far end of
+// 7-Zip's pipe.
+//
+// os/exec copies between the pipe and the far end in the background, and when
+// that copy fails it lets go of the pipe. 7-Zip then complains about the pipe and
+// exits non-zero, and of the two errors Wait reports the exit status. A full
+// disk came out as "The pipe has been ended", and a shard that failed its tag as
+// "Unexpected end of data": both true where 7-Zip stands, and no help to
+// somebody whose disk is full.
+//
+// The field is read only after Wait, which returns after the copying has ended.
+type watchedWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (w *watchedWriter) Write(p []byte) (int, error) {
+	n, err := w.w.Write(p)
+	if err != nil && w.err == nil {
+		w.err = err
+	}
+	return n, err
+}
+
+type watchedReader struct {
+	r   io.Reader
+	err error
+}
+
+func (r *watchedReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	if err != nil && err != io.EOF && r.err == nil {
+		r.err = err
+	}
+	return n, err
+}
+
 // XZReader decompresses an xz stream, producing the bytes that went in. Close
 // must be called; it reports a failure the reader itself could not see, such
-// as a stream that ended early.
+// as a stream that ended early. An error of src comes back as it is.
 func (t *Tool) XZReader(ctx context.Context, src io.Reader) (io.ReadCloser, error) {
 	// No archive name here, unlike the writer, which requires one. With -si on
 	// an extract command 7-Zip reads any positional argument as a filter
@@ -130,9 +174,9 @@ func (t *Tool) XZReader(ctx context.Context, src io.Reader) (io.ReadCloser, erro
 	// then writes zero bytes and exits successfully. On a restore path that
 	// reads as an empty backup, so the argument list has to stay exactly this.
 	cmd := t.Command(ctx, append([]string{"e", "-txz", "-si", "-so"}, quiet...)...)
-	cmd.Stdin = src
 
-	r := &xzOut{cmd: cmd}
+	r := &xzOut{cmd: cmd, src: &watchedReader{r: src}}
+	cmd.Stdin = r.src
 	cmd.Stderr = &r.stderr
 
 	stdout, err := cmd.StdoutPipe()
@@ -149,6 +193,7 @@ func (t *Tool) XZReader(ctx context.Context, src io.Reader) (io.ReadCloser, erro
 
 type xzOut struct {
 	cmd    *exec.Cmd
+	src    *watchedReader
 	stdout io.ReadCloser
 	stderr bytes.Buffer
 
@@ -180,7 +225,10 @@ func (r *xzOut) Close() error {
 func (r *xzOut) wait() error {
 	r.once.Do(func() {
 		err := r.cmd.Wait()
-		if err != nil {
+		switch {
+		case r.src.err != nil:
+			r.err = r.src.err
+		case err != nil:
 			r.err = commandError("decompressing", err, r.stderr.Bytes())
 		}
 	})
